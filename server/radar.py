@@ -61,7 +61,19 @@ TRADE_SOL = float(os.environ.get("TRADE_SOL", "0.02"))
 MAX_POS = int(os.environ.get("TRADE_MAX_POS", "3"))
 DAILY_LOSS = float(os.environ.get("TRADE_DAILY_LOSS_SOL", "0.1"))
 MIN_STARS = 4
-trader = {"mode": "paper", "paper_sol": 1.0, "positions": {}, "trades": [], "day": "", "day_pnl": 0.0}
+trader = {"mode": "paper", "paper_sol": 1.0, "positions": {}, "trades": [], "day": "", "day_pnl": 0.0, "keywords": []}
+
+def norm_kw(x):
+    return "".join(c for c in str(x).lower() if c.isalnum())
+
+def kw_match(t):
+    kws = trader.get("keywords") or []
+    if not kws: return ""
+    name_n, sym_n = norm_kw(t.get("name", "")), norm_kw(t.get("symbol", ""))
+    for k in kws:
+        if k and (k in name_n or k in sym_n):
+            return k
+    return ""
 if TRADE_FILE.exists():
     try: trader.update(json.loads(TRADE_FILE.read_text()))
     except Exception: pass
@@ -103,16 +115,19 @@ def log_trade(side, pos, sol, mc, sig="", pnl=None):
     trader["trades"] = trader["trades"][-200:]
     save_trader()
 
-def trader_maybe_buy(t, stars, now):
+def trader_maybe_buy(t, stars, now, kw=""):
     if trader["mode"] == "off": return
     trader_day_reset(now)
     mint = t["mint"]
     if mint in trader["positions"]: return
     if len(trader["positions"]) >= MAX_POS: return
-    if stars < MIN_STARS: return
+    # Modo noticia: si coincide con un meme famoso de tu lista, entra antes
+    min_stars = 3 if kw else MIN_STARS
+    min_vol = 500 if kw else 1000
+    if stars < min_stars: return
     if now - t["created"] > 180: return
     if not (3000 <= t["mcap_usd"] <= 150000): return
-    if t["vol5"] < 1000: return
+    if t["vol5"] < min_vol: return
     if trader["day_pnl"] <= -DAILY_LOSS: return
     mc = t["mcap_usd"]
     mode = trader["mode"]
@@ -137,7 +152,7 @@ def trader_maybe_buy(t, stars, now):
     log_trade("buy", pos, TRADE_SOL, mc, sig)
     tag = "📝 PAPER" if mode == "paper" else "🤖 REAL"
     link = f"\nhttps://solscan.io/tx/{sig}" if sig and sig != "paper" else ""
-    tg_send(f"{tag} <b>COMPRA</b> {esc(t['name'])} (${esc(t['symbol'])})\n{TRADE_SOL} SOL @ MCAP {fmt_usd(mc)} · {stars}⭐{link}")
+    tg_send(f"{tag} <b>COMPRA</b> {esc(t['name'])} (${esc(t['symbol'])})\n{TRADE_SOL} SOL @ MCAP {fmt_usd(mc)} · {stars}⭐" + (f" · 📰 keyword «{esc(kw)}»" if kw else "") + f"{link}")
     save_trader()
 
 def trader_sell(mint, pct, mc, now, reason):
@@ -345,7 +360,8 @@ def check_alert(t, now):
     elif t["mcap_usd"] >= 25000: level, why = 1, f"Cruzó {fmt_usd(t['mcap_usd'])}"
     if not level: return
     stars, note = score(t, v60)
-    star_txt = "⭐" * stars + "☆" * (5 - stars) + f" ({stars}/5)" + (f" · {note}" if note else "")
+    kw = kw_match(t)
+    star_txt = "⭐" * stars + "☆" * (5 - stars) + f" ({stars}/5)" + (f" · {note}" if note else "") + (f" · 📰 NOTICIA «{esc(kw)}»" if kw else "")
     prev = alerted.get(t["mint"])
     if prev and level <= prev[0] and now - prev[1] <= 120: return
     alerted[t["mint"]] = (level, now)
@@ -360,7 +376,7 @@ def check_alert(t, now):
         + pump_links(t["mint"])
     )
     print("ALERTA", t["symbol"], why, flush=True)
-    trader_maybe_buy(t, stars, now)
+    trader_maybe_buy(t, stars, now, kw)
 
 # ---------- escaner de salida ----------
 def exit_signal(pos, now):
@@ -465,6 +481,7 @@ HELP = ("<b>RADAR — comandos</b>\n"
         "/dejar &lt;contrato&gt; — deja de vigilar\n"
         "/estado — salud del radar (stream, polls, alertas)\n"
         "/bot — bot de trading (papel/real/off/panico)\n"
+        "/keywords — memes famosos para el modo noticia\n"
         "/trades — historial del bot\n"
         "/ayuda — esto")
 
@@ -554,6 +571,26 @@ async def handle_command(text):
                 lines.append(f"• {esc(pos['symbol'])} {pnl:+.0f}% · entrada {fmt_usd(pos['entry_mc'])} → {fmt_usd(cur)} [{pos.get('mode','?')}]")
             lines.append("\n/bot papel · /bot real · /bot off · /bot panico · /trades")
             tg_send("\n".join(lines))
+    elif cmd == "/keywords":
+        sub = parts[1].lower() if len(parts) >= 2 else "lista"
+        kws = trader.setdefault("keywords", [])
+        if sub == "add" and len(parts) >= 3:
+            k = norm_kw(" ".join(parts[2:]))
+            if k and k not in kws:
+                kws.append(k); save_trader()
+                tg_send(f"📰 Keyword agregada: «{esc(k)}». El bot entra antes en monedas con ese meme.")
+            else:
+                tg_send("Esa keyword ya está en la lista.")
+        elif sub in ("quitar", "remove", "del") and len(parts) >= 3:
+            k = norm_kw(" ".join(parts[2:]))
+            if k in kws:
+                kws.remove(k); save_trader()
+                tg_send(f"Quité «{esc(k)}» de la lista.")
+            else:
+                tg_send("Esa keyword no estaba en la lista.")
+        else:
+            tg_send("<b>Keywords (memes famosos):</b>\n" + (", ".join(esc(k) for k in kws) if kws else "(ninguna todavía)") +
+                    "\n\n/keywords add &lt;palabra&gt; · /keywords quitar &lt;palabra&gt;")
     elif cmd == "/trades":
         if not trader["trades"]:
             tg_send("Sin trades todavía.")
