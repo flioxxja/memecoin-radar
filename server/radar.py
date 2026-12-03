@@ -7,7 +7,7 @@ Comandos: /start, /vigilar <contrato> [mcap_entrada_usd], /posiciones,
 Config: /etc/apexs/radar.env con TELEGRAM_BOT_TOKEN. El chat_id se captura
 solo con /start (chat_id.txt). Posiciones en positions.json.
 """
-import asyncio, json, os, sys, time, urllib.request, urllib.parse
+import asyncio, html, json, os, sys, time, urllib.request, urllib.parse
 from pathlib import Path
 
 try:
@@ -40,6 +40,9 @@ tokens = {}      # mint -> estado en vivo
 alerted = {}     # mint -> (nivel, ts) alertas de despegue
 positions = {}   # mint -> posicion vigilada
 PRUNE_S = 20 * 60
+stats = {"alerts": 0, "trades": 0, "created": 0, "reconnects": 0,
+         "last_msg": 0.0, "stream_up": False, "started": time.time()}
+esc = html.escape
 
 if POS_FILE.exists():
     try: positions = json.loads(POS_FILE.read_text())
@@ -135,10 +138,11 @@ def check_alert(t, now):
     prev = alerted.get(t["mint"])
     if prev and level <= prev[0] and now - prev[1] <= 120: return
     alerted[t["mint"]] = (level, now)
+    stats["alerts"] += 1
     age = int(now - t["created"])
     tg_send(
         f"{'🚀' if level == 2 else '🚨'} <b>{why}</b>\n"
-        f"<b>{t['name']}</b> (${t['symbol']})\n"
+        f"<b>{esc(t['name'])}</b> (${esc(t['symbol'])})\n"
         f"MCAP: <b>{fmt_usd(mc_usd)}</b> · {t['mcap']:.1f} SOL · edad {age}s\n"
         f"Compras {t['buys']} · Ventas {t['sells']} · Traders {len(t['traders'])} · Vol {t['vol']:.1f} SOL\n"
         + pump_links(t["mint"])
@@ -190,7 +194,7 @@ def update_position(mint, cur_usd, now):
         pos["sig_level"], pos["sig_title"] = level, title
         pnl = (cur_usd - pos["entry_usd"]) / pos["entry_usd"] * 100 if pos["entry_usd"] else 0
         tg_send(
-            f"{title}\n<b>{pos.get('name','?')}</b> (${pos.get('symbol','?')})\n"
+            f"{title}\n<b>{esc(str(pos.get('name','?')))}</b> (${esc(str(pos.get('symbol','?')))})\n"
             f"{detail}\n"
             f"Tu entrada: {fmt_usd(pos['entry_usd'])} → ahora: <b>{fmt_usd(cur_usd)}</b> ({pnl:+.0f}%) · pico {fmt_usd(pos['peak_usd'])}\n"
             + pump_links(mint)
@@ -205,6 +209,7 @@ HELP = ("<b>RADAR — comandos</b>\n"
         "/vigilar &lt;contrato&gt; [mcap_entrada] — vigila una posición y te dice cuándo salir\n"
         "/posiciones — tus posiciones con señal actual\n"
         "/dejar &lt;contrato&gt; — deja de vigilar\n"
+        "/estado — salud del radar (stream, alertas, trades)\n"
         "/ayuda — esto")
 
 async def handle_command(text):
@@ -214,6 +219,18 @@ async def handle_command(text):
         tg_send("✅ <b>RADAR CONECTADO</b>\nEscuchando pump.fun en vivo. Te aviso en cuanto una moneda despegue. 🚀\n\n" + HELP)
     elif cmd == "/ayuda":
         tg_send(HELP)
+    elif cmd == "/estado":
+        up = int(time.time() - stats["started"])
+        last = int(time.time() - stats["last_msg"]) if stats["last_msg"] else -1
+        tg_send(
+            "<b>ESTADO DEL RADAR</b>\n"
+            f"Stream pump.fun: {'🟢 conectado' if stats['stream_up'] else '🔴 caído'}\n"
+            f"Último dato del stream: hace {last}s\n"
+            f"Monedas nuevas vistas: {stats['created']} · Trades: {stats['trades']}\n"
+            f"Monedas en seguimiento ahora: {len(tokens)}\n"
+            f"Alertas enviadas: {stats['alerts']} · Reconexiones: {stats['reconnects']}\n"
+            f"SOL: ${sol_usd:.2f} · Encendido hace {up // 3600}h {(up % 3600) // 60}m\n"
+            f"Posiciones vigiladas: {len(positions)}")
     elif cmd == "/vigilar" and len(parts) >= 2:
         mint = parts[1].strip()
         mc_dex, name, sym = await asyncio.to_thread(dex_mcap_usd, mint)
@@ -233,7 +250,7 @@ async def handle_command(text):
         save_positions()
         if ws_ref[0]:
             await ws_ref[0].send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
-        tg_send(f"🎯 Vigilando <b>{name}</b> (${sym})\nEntrada: {fmt_usd(entry)} · ahora {fmt_usd(cur)}\nTe aviso cuándo asegurar, tener cuidado o salir.")
+        tg_send(f"🎯 Vigilando <b>{esc(str(name))}</b> (${esc(str(sym))})\nEntrada: {fmt_usd(entry)} · ahora {fmt_usd(cur)}\nTe aviso cuándo asegurar, tener cuidado o salir.")
     elif cmd == "/posiciones":
         if not positions:
             tg_send("No tienes posiciones vigiladas. Usa /vigilar &lt;contrato&gt;"); return
@@ -242,7 +259,7 @@ async def handle_command(text):
         for mint, pos in positions.items():
             level, title, detail = exit_signal(pos, now)
             pnl = (pos["cur_usd"] - pos["entry_usd"]) / pos["entry_usd"] * 100 if pos["entry_usd"] else 0
-            lines.append(f"\n{title} — <b>{pos.get('name','?')}</b> (${pos.get('symbol','?')})\n{pnl:+.0f}% · {fmt_usd(pos['entry_usd'])} → {fmt_usd(pos['cur_usd'])} · {detail}")
+            lines.append(f"\n{title} — <b>{esc(str(pos.get('name','?')))}</b> (${esc(str(pos.get('symbol','?')))})\n{pnl:+.0f}% · {fmt_usd(pos['entry_usd'])} → {fmt_usd(pos['cur_usd'])} · {detail}")
         tg_send("\n".join(lines))
     elif cmd == "/dejar" and len(parts) >= 2:
         mint = parts[1].strip()
@@ -283,12 +300,15 @@ async def stream():
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
                 keys = list(tokens) + [m for m in positions if m not in tokens]
                 if keys: await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": keys}))
+                stats["stream_up"] = True
                 print("stream conectado", flush=True)
                 async for raw in ws:
                     try: m = json.loads(raw)
                     except Exception: continue
                     now = time.time()
+                    stats["last_msg"] = now
                     if m.get("txType") == "create" and m.get("mint") and m["mint"] not in tokens:
+                        stats["created"] += 1
                         tokens[m["mint"]] = {
                             "mint": m["mint"], "name": m.get("name") or "?", "symbol": m.get("symbol") or "?",
                             "created": now, "mcap": m.get("marketCapSol") or 0,
@@ -302,6 +322,7 @@ async def stream():
                         }
                         await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [m["mint"]]}))
                     elif m.get("txType") in ("buy", "sell"):
+                        stats["trades"] += 1
                         mint = m.get("mint")
                         t = tokens.get(mint)
                         if t:
@@ -329,12 +350,33 @@ async def stream():
                         for k in dead: tokens.pop(k, None)
         except Exception as e:
             print("stream error, reintento en 3s:", e, flush=True)
+            stats["stream_up"] = False
+            stats["reconnects"] += 1
             ws_ref[0] = None
             await asyncio.sleep(3)
 
+async def watchdog():
+    """Si el stream queda mudo +180s (socket zombie), fuerza reconexion."""
+    while True:
+        await asyncio.sleep(30)
+        if stats["stream_up"] and stats["last_msg"] and time.time() - stats["last_msg"] > 180:
+            print("watchdog: stream mudo +180s, forzando reconexion", flush=True)
+            stats["stream_up"] = False
+            if ws_ref[0]:
+                try: await ws_ref[0].close()
+                except Exception: pass
+
+async def heartbeat():
+    while True:
+        await asyncio.sleep(300)
+        last = int(time.time() - stats["last_msg"]) if stats["last_msg"] else -1
+        print(f"heartbeat: stream={'up' if stats['stream_up'] else 'down'} ultimo_dato={last}s "
+              f"creadas={stats['created']} trades={stats['trades']} alertas={stats['alerts']} "
+              f"tokens={len(tokens)} reconexiones={stats['reconnects']} sol=${sol_usd:.2f}", flush=True)
+
 async def main():
     print("Radar arrancando…", flush=True)
-    await asyncio.gather(tg_loop(), sol_loop(), dex_fallback_loop(), stream())
+    await asyncio.gather(tg_loop(), sol_loop(), dex_fallback_loop(), stream(), watchdog(), heartbeat())
 
 if __name__ == "__main__":
     asyncio.run(main())
