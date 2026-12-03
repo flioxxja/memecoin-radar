@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Radar de memecoins 24/7 -> Telegram.
-1) Alertas de despegue (stream pump.fun, sin enfriamiento).
+1) Alertas de despegue: descubrimiento instantaneo via PumpPortal
+   (subscribeNewToken, gratis) + precios/actividad via Dexscreener
+   (polling en lotes cada 15s). NOTA: desde 2026-05-01 PumpPortal cobra
+   el stream de trades (API key + 0.01 SOL/10k), por eso los trades se
+   leen de Dexscreener (gratis, ~15-30s de retraso).
 2) Escaner de salida: vigila tus posiciones y recomienda cuando retirarte.
 Comandos: /start, /vigilar <contrato> [mcap_entrada_usd], /posiciones,
-          /dejar <contrato>, /ayuda
+          /dejar <contrato>, /estado, /ayuda
 Config: /etc/apexs/radar.env con TELEGRAM_BOT_TOKEN. El chat_id se captura
 solo con /start (chat_id.txt). Posiciones en positions.json.
 """
@@ -40,8 +44,9 @@ tokens = {}      # mint -> estado en vivo
 alerted = {}     # mint -> (nivel, ts) alertas de despegue
 positions = {}   # mint -> posicion vigilada
 PRUNE_S = 20 * 60
-stats = {"alerts": 0, "trades": 0, "created": 0, "reconnects": 0,
-         "last_msg": 0.0, "stream_up": False, "started": time.time()}
+POLL_S = 15
+stats = {"alerts": 0, "polls": 0, "created": 0, "dex_hits": 0, "reconnects": 0,
+         "last_msg": 0.0, "last_poll": 0.0, "stream_up": False, "started": time.time()}
 esc = html.escape
 
 if POS_FILE.exists():
@@ -81,7 +86,7 @@ def pump_links(mint):
             f"👻 <a href='{phantom_url}'>Abrir en Phantom</a>\n"
             f"📊 <a href='https://dexscreener.com/solana/{mint}'>Dexscreener</a>")
 
-# ---------- precio SOL + fallback Dexscreener ----------
+# ---------- precio SOL ----------
 async def sol_loop():
     global sol_usd
     while True:
@@ -92,30 +97,42 @@ async def sol_loop():
         except Exception: pass
         await asyncio.sleep(30)
 
-def dex_mcap_usd(mint):
-    """Market cap USD desde Dexscreener (para posiciones ya graduadas)."""
-    try:
-        j = http_json(f"https://api.dexscreener.com/latest/dex/tokens/{mint}")
-        pairs = sorted(j.get("pairs") or [], key=lambda p: (p.get("liquidity") or {}).get("usd") or 0, reverse=True)
-        if pairs:
-            p = pairs[0]
-            return float(p.get("marketCap") or p.get("fdv") or 0), (p.get("baseToken") or {}).get("name") or "?", (p.get("baseToken") or {}).get("symbol") or "?"
-    except Exception: pass
-    return 0.0, "?", "?"
+# ---------- Dexscreener: precios y actividad en lotes ----------
+def dex_batch(mints):
+    """Devuelve {mint: {mc, price, buys5, sells5, vol5, name, symbol}}."""
+    out = {}
+    for i in range(0, len(mints), 30):
+        chunk = mints[i:i+30]
+        try:
+            j = http_json("https://api.dexscreener.com/latest/dex/tokens/" + ",".join(chunk))
+        except Exception as e:
+            print("dex batch error:", e, flush=True)
+            continue
+        best = {}
+        for p in j.get("pairs") or []:
+            addr = (p.get("baseToken") or {}).get("address")
+            if addr not in chunk: continue
+            liq = (p.get("liquidity") or {}).get("usd") or 0
+            if addr not in best or liq > best[addr][0]:
+                best[addr] = (liq, p)
+        for addr, (_, p) in best.items():
+            tx = (p.get("txns") or {}).get("m5") or {}
+            vol = (p.get("volume") or {}).get("m5") or 0
+            out[addr] = {
+                "mc": float(p.get("marketCap") or p.get("fdv") or 0),
+                "price": float(p.get("priceUsd") or 0),
+                "buys5": int(tx.get("buys") or 0),
+                "sells5": int(tx.get("sells") or 0),
+                "vol5": float(vol or 0),
+                "name": (p.get("baseToken") or {}).get("name") or "?",
+                "symbol": (p.get("baseToken") or {}).get("symbol") or "?",
+            }
+    return out
 
-async def dex_fallback_loop():
-    """Posiciones sin trades en pump.fun (graduadas): precio por Dexscreener."""
-    while True:
-        await asyncio.sleep(20)
-        now = time.time()
-        for mint, pos in list(positions.items()):
-            t = tokens.get(mint)
-            if t and now - t.get("last_trade", 0) < 90:
-                continue
-            mc, name, sym = await asyncio.to_thread(dex_mcap_usd, mint)
-            if mc > 0:
-                if pos.get("name") in (None, "?"): pos["name"], pos["symbol"] = name, sym
-                update_position(mint, mc, now)
+def dex_mcap_usd(mint):
+    d = dex_batch([mint]).get(mint)
+    if d: return d["mc"], d["name"], d["symbol"]
+    return 0.0, "?", "?"
 
 # ---------- alertas de despegue ----------
 def vel(t, window_s, now):
@@ -123,17 +140,16 @@ def vel(t, window_s, now):
     for ts, mc in t["hist"]:
         if now - ts <= window_s:
             base = mc; break
-    return (t["mcap"] - base) / base * 100 if base else 0.0
+    return (t["mcap_usd"] - base) / base * 100 if base else 0.0
 
 def check_alert(t, now):
-    v60, v30 = vel(t, 60, now), vel(t, 30, now)
-    buys30 = sum(1 for x in t["buy_times"] if now - x <= 30)
-    mc_usd = t["mcap"] * sol_usd
+    if t["mcap_usd"] <= 0: return
+    v120, v60 = vel(t, 120, now), vel(t, 60, now)
     level, why = 0, ""
-    if v60 >= 100: level, why = 2, f"DESPEGA +{round(v60)}% en 60s"
-    elif v30 >= 40: level, why = 1, f"SE MUEVE +{round(v30)}% en 30s"
-    elif buys30 >= 8: level, why = 1, f"{buys30} compras en 30s"
-    elif mc_usd >= 25000: level, why = 1, f"Cruzó {fmt_usd(mc_usd)}"
+    if v120 >= 100: level, why = 2, f"DESPEGA +{round(v120)}% en ~2min"
+    elif v60 >= 40: level, why = 1, f"SE MUEVE +{round(v60)}% en ~1min"
+    elif t["buys5"] >= 25 and v60 > 10: level, why = 1, f"{t['buys5']} compras en 5min y subiendo"
+    elif t["mcap_usd"] >= 25000: level, why = 1, f"Cruzó {fmt_usd(t['mcap_usd'])}"
     if not level: return
     prev = alerted.get(t["mint"])
     if prev and level <= prev[0] and now - prev[1] <= 120: return
@@ -143,8 +159,8 @@ def check_alert(t, now):
     tg_send(
         f"{'🚀' if level == 2 else '🚨'} <b>{why}</b>\n"
         f"<b>{esc(t['name'])}</b> (${esc(t['symbol'])})\n"
-        f"MCAP: <b>{fmt_usd(mc_usd)}</b> · {t['mcap']:.1f} SOL · edad {age}s\n"
-        f"Compras {t['buys']} · Ventas {t['sells']} · Traders {len(t['traders'])} · Vol {t['vol']:.1f} SOL\n"
+        f"MCAP: <b>{fmt_usd(t['mcap_usd'])}</b> · edad {age}s\n"
+        f"Compras 5m {t['buys5']} · Ventas 5m {t['sells5']} · Vol 5m {fmt_usd(t['vol5'])}\n"
         + pump_links(t["mint"])
     )
     print("ALERTA", t["symbol"], why, flush=True)
@@ -157,44 +173,39 @@ def exit_signal(pos, now):
     pnl = (cur - entry) / entry * 100
     dd_peak = (cur - peak) / peak * 100 if peak > 0 else 0
     t = tokens.get(pos["mint"])
-    sell_dom = False
-    if t:
-        bv = sum(s for ts, side, s in t["trades60"] if side == "buy")
-        sv = sum(s for ts, side, s in t["trades60"] if side == "sell")
-        ns = sum(1 for ts, side, s in t["trades60"] if side == "sell")
-        sell_dom = ns >= 3 and sv > bv * 2
-    if pos.get("creator_sold"):
-        return 3, "🔴 SAL AHORA", "el creador de la moneda vendió"
+    sell_dom = bool(t) and t.get("sells5", 0) >= 5 and t.get("sells5", 0) > t.get("buys5", 0) * 2
     if dd_peak <= -40:
         return 3, "🔴 SAL AHORA", f"cayó {abs(round(dd_peak))}% desde el pico ({fmt_usd(peak)})"
     if pnl <= -30:
         return 3, "🔴 SAL AHORA", f"stop loss: {round(pnl)}% desde tu entrada"
     if sell_dom:
-        return 3, "🔴 SAL AHORA", "presión vendedora fuerte (ventas > 2x compras en 60s)"
+        return 3, "🔴 SAL AHORA", "presión vendedora fuerte (ventas > 2x compras en 5min)"
     if dd_peak <= -25:
         return 2, "🟡 CUIDADO", f"perdiendo fuerza: {abs(round(dd_peak))}% desde el pico"
     if pnl >= 300:
         return 1, "🟢 ASEGURA GANANCIAS", f"+{round(pnl)}% — considera vender la mayor parte"
     if pnl >= 100:
         return 1, "🟢 ASEGURA", f"+{round(pnl)}% — saca tu inversión inicial y deja correr el resto"
-    if now - pos.get("last_trade", now) > 90:
-        return 2, "🟡 SIN MOVIMIENTO", "sin trades hace +90s, el interés se apagó"
+    if now - pos.get("last_change", now) > 180:
+        return 2, "🟡 SIN MOVIMIENTO", "precio quieto hace +3min, el interés se apagó"
     return 0, "⚪ MANTÉN", f"{pnl:+.0f}% desde tu entrada"
 
 def update_position(mint, cur_usd, now):
     pos = positions.get(mint)
     if not pos or cur_usd <= 0: return
+    prev_cur = pos.get("cur_usd", 0)
     pos["cur_usd"] = cur_usd
     pos["last_trade"] = now
+    if prev_cur <= 0 or abs(cur_usd - prev_cur) / prev_cur > 0.005:
+        pos["last_change"] = now
     if cur_usd > pos.get("peak_usd", 0): pos["peak_usd"] = cur_usd
     level, title, detail = exit_signal(pos, now)
     prev = pos.get("sig_level", 0)
-    # avisa al subir de nivel o al cambiar de senal relevante
     if level > prev or (level >= 2 and pos.get("sig_title") != title):
         pos["sig_level"], pos["sig_title"] = level, title
         pnl = (cur_usd - pos["entry_usd"]) / pos["entry_usd"] * 100 if pos["entry_usd"] else 0
         tg_send(
-            f"{title}\n<b>{esc(str(pos.get('name','?')))}</b> (${esc(str(pos.get('symbol','?')))})\n"
+            f"{title}\n<b>{esc(str(pos.get('name','?')))}</b> (${esc(str(pos.get('symbol','?')))})\n" +
             f"{detail}\n"
             f"Tu entrada: {fmt_usd(pos['entry_usd'])} → ahora: <b>{fmt_usd(cur_usd)}</b> ({pnl:+.0f}%) · pico {fmt_usd(pos['peak_usd'])}\n"
             + pump_links(mint)
@@ -204,12 +215,49 @@ def update_position(mint, cur_usd, now):
         pos["sig_level"], pos["sig_title"] = level, title
     save_positions()
 
+# ---------- motor de polling Dexscreener ----------
+async def poll_loop():
+    while True:
+        await asyncio.sleep(POLL_S)
+        now = time.time()
+        mints = [m for m, t in tokens.items() if now - t["created"] <= PRUNE_S]
+        for m in positions:
+            if m not in tokens:
+                tokens[m] = {"mint": m, "name": positions[m].get("name", "?"),
+                             "symbol": positions[m].get("symbol", "?"), "created": now,
+                             "mcap_usd": positions[m].get("cur_usd", 0), "buys5": 0,
+                             "sells5": 0, "vol5": 0.0, "hist": [], "last_change": now}
+            if m not in mints: mints.append(m)
+        if not mints: continue
+        data = await asyncio.to_thread(dex_batch, mints)
+        stats["polls"] += 1
+        stats["last_poll"] = now
+        stats["dex_hits"] = len(data)
+        for mint, d in data.items():
+            t = tokens.get(mint)
+            if not t or d["mc"] <= 0: continue
+            if t["name"] in ("?", ""): t["name"] = d["name"]
+            if t["symbol"] in ("?", ""): t["symbol"] = d["symbol"]
+            prev_mc = t["mcap_usd"]
+            t["mcap_usd"] = d["mc"]; t["buys5"] = d["buys5"]
+            t["sells5"] = d["sells5"]; t["vol5"] = d["vol5"]
+            if prev_mc <= 0 or abs(d["mc"] - prev_mc) / prev_mc > 0.005:
+                t["last_change"] = now
+            t["hist"].append((now, d["mc"]))
+            t["hist"] = [(ts, mc) for ts, mc in t["hist"] if now - ts <= 180]
+            check_alert(t, now)
+            if mint in positions:
+                update_position(mint, d["mc"], now)
+        # prune viejas sin alerta ni posicion
+        dead = [k for k, t in tokens.items() if now - t["created"] > PRUNE_S and k not in alerted and k not in positions]
+        for k in dead: tokens.pop(k, None)
+
 # ---------- comandos Telegram ----------
 HELP = ("<b>RADAR — comandos</b>\n"
         "/vigilar &lt;contrato&gt; [mcap_entrada] — vigila una posición y te dice cuándo salir\n"
         "/posiciones — tus posiciones con señal actual\n"
         "/dejar &lt;contrato&gt; — deja de vigilar\n"
-        "/estado — salud del radar (stream, alertas, trades)\n"
+        "/estado — salud del radar (stream, polls, alertas)\n"
         "/ayuda — esto")
 
 async def handle_command(text):
@@ -222,11 +270,12 @@ async def handle_command(text):
     elif cmd == "/estado":
         up = int(time.time() - stats["started"])
         last = int(time.time() - stats["last_msg"]) if stats["last_msg"] else -1
+        lastp = int(time.time() - stats["last_poll"]) if stats["last_poll"] else -1
         tg_send(
             "<b>ESTADO DEL RADAR</b>\n"
-            f"Stream pump.fun: {'🟢 conectado' if stats['stream_up'] else '🔴 caído'}\n"
-            f"Último dato del stream: hace {last}s\n"
-            f"Monedas nuevas vistas: {stats['created']} · Trades: {stats['trades']}\n"
+            f"Stream pump.fun (nuevas): {'🟢 conectado' if stats['stream_up'] else '🔴 caído'} · último dato hace {last}s\n"
+            f"Precios Dexscreener: último poll hace {lastp}s · {stats['dex_hits']} monedas con datos\n"
+            f"Monedas nuevas vistas: {stats['created']} · Polls: {stats['polls']}\n"
             f"Monedas en seguimiento ahora: {len(tokens)}\n"
             f"Alertas enviadas: {stats['alerts']} · Reconexiones: {stats['reconnects']}\n"
             f"SOL: ${sol_usd:.2f} · Encendido hace {up // 3600}h {(up % 3600) // 60}m\n"
@@ -235,8 +284,8 @@ async def handle_command(text):
         mint = parts[1].strip()
         mc_dex, name, sym = await asyncio.to_thread(dex_mcap_usd, mint)
         t = tokens.get(mint)
-        cur = (t["mcap"] * sol_usd) if t and sol_usd else mc_dex
-        if t: name, sym = t["name"], t["symbol"]
+        cur = (t["mcap_usd"] if t and t["mcap_usd"] > 0 else mc_dex)
+        if t and t["name"] != "?": name, sym = t["name"], t["symbol"]
         entry = 0.0
         if len(parts) >= 3:
             try: entry = float(parts[2].replace("$", "").replace(",", ""))
@@ -244,12 +293,11 @@ async def handle_command(text):
         if entry <= 0: entry = cur
         if cur <= 0:
             tg_send("⚠️ No encontré esa moneda (¿contrato correcto?). Prueba de nuevo en unos segundos."); return
+        now = time.time()
         positions[mint] = {"mint": mint, "name": name, "symbol": sym, "entry_usd": entry,
-                           "cur_usd": cur, "peak_usd": max(cur, entry), "last_trade": time.time(),
-                           "sig_level": 0, "sig_title": "", "creator_sold": False}
+                           "cur_usd": cur, "peak_usd": max(cur, entry), "last_trade": now,
+                           "last_change": now, "sig_level": 0, "sig_title": ""}
         save_positions()
-        if ws_ref[0]:
-            await ws_ref[0].send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
         tg_send(f"🎯 Vigilando <b>{esc(str(name))}</b> (${esc(str(sym))})\nEntrada: {fmt_usd(entry)} · ahora {fmt_usd(cur)}\nTe aviso cuándo asegurar, tener cuidado o salir.")
     elif cmd == "/posiciones":
         if not positions:
@@ -267,8 +315,6 @@ async def handle_command(text):
             save_positions(); tg_send("Dejé de vigilar esa posición. 👋")
         else:
             tg_send("Esa posición no estaba vigilada.")
-
-ws_ref = [None]
 
 async def tg_loop():
     global chat_id
@@ -291,17 +337,14 @@ async def tg_loop():
             print("getUpdates error:", e, flush=True)
             await asyncio.sleep(5)
 
-# ---------- stream pump.fun ----------
+# ---------- stream pump.fun (solo creaciones, gratis) ----------
 async def stream():
     while True:
         try:
             async with websockets.connect("wss://pumpportal.fun/api/data", ping_interval=20) as ws:
-                ws_ref[0] = ws
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
-                keys = list(tokens) + [m for m in positions if m not in tokens]
-                if keys: await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": keys}))
                 stats["stream_up"] = True
-                print("stream conectado", flush=True)
+                print("stream conectado (solo nuevas)", flush=True)
                 async for raw in ws:
                     try: m = json.loads(raw)
                     except Exception: continue
@@ -309,50 +352,20 @@ async def stream():
                     stats["last_msg"] = now
                     if m.get("txType") == "create" and m.get("mint") and m["mint"] not in tokens:
                         stats["created"] += 1
+                        mc_sol = m.get("marketCapSol") or 0
                         tokens[m["mint"]] = {
-                            "mint": m["mint"], "name": m.get("name") or "?", "symbol": m.get("symbol") or "?",
-                            "created": now, "mcap": m.get("marketCapSol") or 0,
-                            "buys": 1 if m.get("initialBuy") else 0, "sells": 0,
-                            "vol": m.get("solAmount") or 0,
-                            "creator": m.get("traderPublicKey") or "",
-                            "traders": {m["traderPublicKey"]} if m.get("traderPublicKey") else set(),
-                            "hist": [(now, m.get("marketCapSol") or 0)],
-                            "buy_times": [now] if m.get("initialBuy") else [],
-                            "trades60": [], "last_trade": now,
+                            "mint": m["mint"], "name": m.get("name") or "?",
+                            "symbol": m.get("symbol") or "?",
+                            "created": now,
+                            "mcap_usd": mc_sol * sol_usd if sol_usd else 0,
+                            "buys5": 0, "sells5": 0, "vol5": 0.0,
+                            "hist": [(now, mc_sol * sol_usd)] if sol_usd and mc_sol else [],
+                            "last_change": now,
                         }
-                        await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [m["mint"]]}))
-                    elif m.get("txType") in ("buy", "sell"):
-                        stats["trades"] += 1
-                        mint = m.get("mint")
-                        t = tokens.get(mint)
-                        if t:
-                            if isinstance(m.get("marketCapSol"), (int, float)): t["mcap"] = m["marketCapSol"]
-                            t["vol"] += m.get("solAmount") or 0
-                            t["last_trade"] = now
-                            if m.get("traderPublicKey"): t["traders"].add(m["traderPublicKey"])
-                            if m["txType"] == "buy":
-                                t["buys"] += 1; t["buy_times"].append(now)
-                            else:
-                                t["sells"] += 1
-                                if m.get("traderPublicKey") and m["traderPublicKey"] == t.get("creator") and mint in positions:
-                                    positions[mint]["creator_sold"] = True
-                            t["trades60"].append((now, m["txType"], m.get("solAmount") or 0))
-                            t["trades60"] = [x for x in t["trades60"] if now - x[0] <= 60]
-                            t["hist"].append((now, t["mcap"]))
-                            t["hist"] = [(ts, mc) for ts, mc in t["hist"] if now - ts <= 120]
-                            t["buy_times"] = [x for x in t["buy_times"] if now - x <= 60]
-                            check_alert(t, now)
-                        if mint in positions and sol_usd:
-                            update_position(mint, (t["mcap"] * sol_usd) if t else positions[mint]["cur_usd"], now)
-                    dead = [k for k, t in tokens.items() if now - t["created"] > PRUNE_S and k not in alerted and k not in positions]
-                    if dead:
-                        await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": dead}))
-                        for k in dead: tokens.pop(k, None)
         except Exception as e:
             print("stream error, reintento en 3s:", e, flush=True)
             stats["stream_up"] = False
             stats["reconnects"] += 1
-            ws_ref[0] = None
             await asyncio.sleep(3)
 
 async def watchdog():
@@ -362,21 +375,21 @@ async def watchdog():
         if stats["stream_up"] and stats["last_msg"] and time.time() - stats["last_msg"] > 180:
             print("watchdog: stream mudo +180s, forzando reconexion", flush=True)
             stats["stream_up"] = False
-            if ws_ref[0]:
-                try: await ws_ref[0].close()
-                except Exception: pass
+            # el cierre lo provoca el ping timeout de websockets; aqui solo
+            # marcamos el estado para /estado y el heartbeat
 
 async def heartbeat():
     while True:
         await asyncio.sleep(300)
         last = int(time.time() - stats["last_msg"]) if stats["last_msg"] else -1
+        lastp = int(time.time() - stats["last_poll"]) if stats["last_poll"] else -1
         print(f"heartbeat: stream={'up' if stats['stream_up'] else 'down'} ultimo_dato={last}s "
-              f"creadas={stats['created']} trades={stats['trades']} alertas={stats['alerts']} "
-              f"tokens={len(tokens)} reconexiones={stats['reconnects']} sol=${sol_usd:.2f}", flush=True)
+              f"poll={lastp}s creadas={stats['created']} polls={stats['polls']} dex={stats['dex_hits']} "
+              f"alertas={stats['alerts']} tokens={len(tokens)} reconexiones={stats['reconnects']} sol=${sol_usd:.2f}", flush=True)
 
 async def main():
     print("Radar arrancando…", flush=True)
-    await asyncio.gather(tg_loop(), sol_loop(), dex_fallback_loop(), stream(), watchdog(), heartbeat())
+    await asyncio.gather(tg_loop(), sol_loop(), poll_loop(), stream(), watchdog(), heartbeat())
 
 if __name__ == "__main__":
     asyncio.run(main())

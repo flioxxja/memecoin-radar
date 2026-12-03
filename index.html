@@ -82,7 +82,7 @@
 
 <main>
   <h2>🚨 EMPIEZA A MOVERSE <span class="n" id="na"></span></h2>
-  <div class="alerts" id="alerts"><div class="empty">Escuchando el stream… cuando una moneda despegue, aparece aquí al instante.</div></div>
+  <div class="alerts" id="alerts"><div class="empty">Escuchando el stream… cuando una moneda despegue, aparece aquí.</div></div>
 
   <h2>🎯 MIS POSICIONES — ¿CUÁNDO SALIR?</h2>
   <div class="search" style="margin:0 0 8px">
@@ -96,13 +96,13 @@
   <table>
     <thead><tr>
       <th>MONEDA</th><th class="r">EDAD</th><th class="r">MCAP</th>
-      <th class="r hideS">COMPRAS</th><th class="r hideS">VENTAS</th><th class="r">VELOCIDAD 60s</th>
+      <th class="r hideS">COMPRAS 5M</th><th class="r hideS">VENTAS 5M</th><th class="r">VELOCIDAD 2MIN</th>
     </tr></thead>
     <tbody id="feed"></tbody>
   </table>
 
   <footer>
-    Stream en tiempo real de pump.fun (PumpPortal) — detección instantánea, sin enfriamiento.
+    Descubrimiento instantáneo de monedas nuevas vía PumpPortal + precios y actividad vía Dexscreener (actualización cada ~20s).
     <b>LA REAL</b> = la copia con más market cap entre las que comparten nombre; el resto son copias.
     Esto es un radar de datos, no consejo financiero: la gran mayoría de memecoins termina en −99%. DYOR.
   </footer>
@@ -112,10 +112,11 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const tokens = new Map();       // mint -> token state
-const alerted = new Map();      // mint -> {level, at}
+const alerted = new Map();      // mint -> {level, at, why}
 let solUsd = 0, soundOn = false, audioCtx = null;
 let createsLastMin = [];
 const PRUNE_MS = 20 * 60 * 1000;
+const POLL_MS = 20000;
 
 const fmt$ = v => {
   if (!isFinite(v)) return '—';
@@ -130,6 +131,7 @@ const fmtAge = ms => {
   return m + 'm ' + (s%60) + 's';
 };
 const norm = s => (s||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+const mcOf = t => t.mcapUsd > 0 ? t.mcapUsd : t.mcapSol * solUsd;
 
 function beep(freq=880, dur=0.12){
   if (!soundOn) return;
@@ -159,27 +161,19 @@ async function loadSol(){
 }
 loadSol(); setInterval(loadSol, 30000);
 
+/* ===== Descubrimiento: stream de creaciones (PumpPortal, gratis) ===== */
 let ws;
 function connect(){
   ws = new WebSocket('wss://pumpportal.fun/api/data');
   ws.onopen = () => {
     $('dot').classList.add('on'); $('conn').textContent = 'en vivo';
     ws.send(JSON.stringify({method:'subscribeNewToken'}));
-    for (const [mint, p] of positions){
-      if (!tokens.has(mint)){
-        tokens.set(mint, { mint, name: p.name, symbol: p.symbol, created: Date.now(), mcapSol: 0,
-          buys:0, sells:0, volSol:0, creator:'', traders:new Set(), hist:[], buyTimes:[], trades60:[], lastTrade: Date.now(), uri:'' });
-      }
-    }
-    const mints = [...tokens.keys()];
-    if (mints.length) ws.send(JSON.stringify({method:'subscribeTokenTrade', keys:mints}));
   };
   ws.onclose = () => { $('dot').classList.remove('on'); $('conn').textContent = 'reconectando…'; setTimeout(connect, 1500); };
   ws.onerror = () => { try{ ws.close(); }catch(e){} };
   ws.onmessage = ev => {
     let m; try{ m = JSON.parse(ev.data); }catch(e){ return; }
     if (m.txType === 'create') onCreate(m);
-    else if (m.txType === 'buy' || m.txType === 'sell') onTrade(m);
   };
 }
 connect();
@@ -188,61 +182,85 @@ function onCreate(m){
   if (!m.mint || tokens.has(m.mint)) return;
   const now = Date.now();
   createsLastMin.push(now);
+  const mcUsd = (m.marketCapSol || 0) * solUsd;
   tokens.set(m.mint, {
     mint: m.mint, name: m.name || '?', symbol: m.symbol || '?',
-    created: now, mcapSol: m.marketCapSol || 0,
-    buys: m.initialBuy ? 1 : 0, sells: 0, volSol: m.solAmount || 0,
-    creator: m.traderPublicKey || '',
-    traders: new Set(m.traderPublicKey ? [m.traderPublicKey] : []),
-    hist: [{t: now, mc: m.marketCapSol || 0}],
-    buyTimes: m.initialBuy ? [now] : [],
-    trades60: [], lastTrade: now,
-    uri: m.uri || ''
+    created: now, mcapSol: m.marketCapSol || 0, mcapUsd: mcUsd,
+    buys5: 0, sells5: 0, vol5: 0,
+    hist: mcUsd > 0 ? [{t: now, mc: mcUsd}] : [],
+    lastChange: now, uri: m.uri || ''
   });
-  ws.send(JSON.stringify({method:'subscribeTokenTrade', keys:[m.mint]}));
   render();
 }
 
-function onTrade(m){
-  const t = tokens.get(m.mint);
-  if (!t) return;
+/* ===== Precios y actividad: Dexscreener en lotes ===== */
+async function pollDex(){
   const now = Date.now();
-  if (typeof m.marketCapSol === 'number') t.mcapSol = m.marketCapSol;
-  t.volSol += m.solAmount || 0;
-  t.lastTrade = now;
-  if (m.traderPublicKey) t.traders.add(m.traderPublicKey);
-  if (m.txType === 'buy'){ t.buys++; t.buyTimes.push(now); }
-  else {
-    t.sells++;
-    if (m.traderPublicKey && m.traderPublicKey === t.creator && positions.has(m.mint))
-      positions.get(m.mint).creatorSold = true;
+  const fresh = [...tokens.values()]
+    .filter(t => now - t.created <= PRUNE_MS || positions.has(t.mint))
+    .sort((a,b) => b.created - a.created)
+    .slice(0, 150);
+  const mints = [...new Set([...fresh.map(t => t.mint), ...positions.keys()])];
+  if (!mints.length) return;
+  for (let i = 0; i < mints.length; i += 30){
+    const chunk = mints.slice(i, i + 30);
+    let j;
+    try{
+      const r = await fetch('https://api.dexscreener.com/latest/dex/tokens/' + chunk.join(','));
+      j = await r.json();
+    }catch(e){ continue; }
+    const best = new Map();
+    for (const p of (j.pairs || [])){
+      const addr = p.baseToken?.address;
+      if (!addr || !chunk.includes(addr)) continue;
+      const liq = p.liquidity?.usd || 0;
+      if (!best.has(addr) || liq > best.get(addr).liq) best.set(addr, {liq, p});
+    }
+    for (const [addr, {p}] of best){
+      let t = tokens.get(addr);
+      if (!t){
+        t = { mint: addr, name: p.baseToken?.name || '?', symbol: p.baseToken?.symbol || '?',
+          created: now, mcapSol: 0, mcapUsd: 0, buys5: 0, sells5: 0, vol5: 0,
+          hist: [], lastChange: now, uri: '' };
+        tokens.set(addr, t);
+      }
+      const mc = parseFloat(p.marketCap || p.fdv || 0);
+      if (!mc) continue;
+      if (t.name === '?') t.name = p.baseToken?.name || '?';
+      if (t.symbol === '?') t.symbol = p.baseToken?.symbol || '?';
+      const prev = t.mcapUsd;
+      t.mcapUsd = mc;
+      t.buys5 = p.txns?.m5?.buys || 0;
+      t.sells5 = p.txns?.m5?.sells || 0;
+      t.vol5 = p.volume?.m5 || 0;
+      if (!prev || Math.abs(mc - prev) / prev > 0.005) t.lastChange = now;
+      t.hist.push({t: now, mc});
+      while (t.hist.length > 2 && now - t.hist[0].t > 180000) t.hist.shift();
+      checkAlert(t, now);
+      if (positions.has(addr)) updatePosition(addr, mc, now);
+    }
   }
-  t.trades60.push({t: now, side: m.txType, sol: m.solAmount || 0});
-  t.trades60 = t.trades60.filter(x => now - x.t <= 60000);
-  t.hist.push({t: now, mc: t.mcapSol});
-  while (t.hist.length > 2 && now - t.hist[0].t > 120000) t.hist.shift();
-  while (t.buyTimes.length && now - t.buyTimes[0] > 60000) t.buyTimes.shift();
-  checkAlert(t, now);
-  if (positions.has(m.mint) && solUsd) updatePosition(m.mint, t.mcapSol * solUsd, now);
-  renderSoon();
+  renderSoon(); renderAlerts(false);
 }
+setInterval(pollDex, POLL_MS);
+setTimeout(pollDex, 3000);
 
 function vel(t, windowMs){
   const now = Date.now();
   let base = null;
   for (const h of t.hist){ if (now - h.t <= windowMs){ base = h; break; } }
   if (!base || base.mc <= 0) return 0;
-  return (t.mcapSol - base.mc) / base.mc * 100;
+  return (mcOf(t) - base.mc) / base.mc * 100;
 }
 
 function checkAlert(t, now){
-  const v60 = vel(t, 60000), v30 = vel(t, 30000);
-  const buys30 = t.buyTimes.filter(x => now - x <= 30000).length;
-  const mcUsd = t.mcapSol * solUsd;
+  const mcUsd = mcOf(t);
+  if (!mcUsd) return;
+  const v120 = vel(t, 120000), v60 = vel(t, 60000);
   let level = 0, why = '';
-  if (v60 >= 100){ level = 2; why = 'DESPEGA +' + Math.round(v60) + '% en 60s'; }
-  else if (v30 >= 40){ level = 1; why = 'SE MUEVE +' + Math.round(v30) + '% en 30s'; }
-  else if (buys30 >= 8){ level = 1; why = buys30 + ' compras en 30s'; }
+  if (v120 >= 100){ level = 2; why = 'DESPEGA +' + Math.round(v120) + '% en ~2min'; }
+  else if (v60 >= 40){ level = 1; why = 'SE MUEVE +' + Math.round(v60) + '% en ~1min'; }
+  else if (t.buys5 >= 25 && v60 > 10){ level = 1; why = t.buys5 + ' compras en 5min y subiendo'; }
   else if (mcUsd >= 25000){ level = 1; why = 'Cruzó ' + fmt$(mcUsd); }
   if (!level) return;
   const prev = alerted.get(t.mint);
@@ -263,7 +281,7 @@ function leaders(){
   }
   const lead = new Set(), count = new Map();
   for (const [k, arr] of groups){
-    arr.sort((a,b) => b.mcapSol - a.mcapSol);
+    arr.sort((a,b) => mcOf(b) - mcOf(a));
     lead.add(arr[0].mint); count.set(k, arr.length);
   }
   return {lead, count};
@@ -288,27 +306,27 @@ function renderAlerts(flash){
     .sort((x,y) => y.a.at - x.a.at).slice(0, 12);
   $('na').textContent = arr.length ? '(' + arr.length + ')' : '';
   if (!arr.length){
-    $('alerts').innerHTML = '<div class="empty">Escuchando el stream… cuando una moneda despegue, aparece aquí al instante.</div>';
+    $('alerts').innerHTML = '<div class="empty">Escuchando el stream… cuando una moneda despegue, aparece aquí.</div>';
     return;
   }
   $('alerts').innerHTML = arr.map(({t, a}, i) => {
     const k = norm(t.symbol) || norm(t.name);
     const copies = count.get(k) || 1;
     const isLead = lead.has(t.mint);
-    const v60 = vel(t, 60000);
+    const v120 = vel(t, 120000);
     return `<div class="card hot ${flash && i === 0 ? 'flash' : ''}">
       <div class="crow">
-        <div class="ava">${(t.symbol||'?').slice(0,2).toUpperCase()}</div>
+        <div class="ava">${escapeHtml((t.symbol||'?').slice(0,2).toUpperCase())}</div>
         <div>
           <div class="nm">${escapeHtml(t.name)}${copies > 1 ? (isLead ? '<span class="badge b-real">LA REAL · ' + copies + ' copias</span>' : '<span class="badge b-copy">COPIA</span>') : ''}<span class="badge ${a.level === 2 ? 'b-fly' : 'b-move'}">${a.why}</span></div>
           <div class="tk">$${escapeHtml(t.symbol)} · hace ${fmtAge(Date.now() - t.created)}</div>
         </div>
-        <div class="mc"><div class="v">${fmt$(t.mcapSol * solUsd)}</div><div class="s">${t.mcapSol.toFixed(1)} SOL</div></div>
+        <div class="mc"><div class="v">${fmt$(mcOf(t))}</div><div class="s">MCAP</div></div>
       </div>
       <div class="stats">
-        <span>Compras <b>${t.buys}</b></span><span>Ventas <b>${t.sells}</b></span>
-        <span>Traders <b>${t.traders.size}</b></span><span>Vol <b>${t.volSol.toFixed(1)} SOL</b></span>
-        <span class="${v60 >= 0 ? 'up' : 'dn'}">${v60 >= 0 ? '+' : ''}${Math.round(v60)}% / 60s</span>
+        <span>Compras 5m <b>${t.buys5}</b></span><span>Ventas 5m <b>${t.sells5}</b></span>
+        <span>Vol 5m <b>${fmt$(t.vol5)}</b></span>
+        <span class="${v120 >= 0 ? 'up' : 'dn'}">${v120 >= 0 ? '+' : ''}${Math.round(v120)}% / 2min</span>
       </div>
       ${links(t)}
     </div>`;
@@ -331,7 +349,7 @@ function render(){
   let arr = [...tokens.values()];
   if (q){
     arr = arr.filter(t => norm(t.name).includes(q) || norm(t.symbol).includes(q));
-    arr.sort((a,b) => b.mcapSol - a.mcapSol);
+    arr.sort((a,b) => mcOf(b) - mcOf(a));
     $('feedTitle').textContent = '🔎 RESULTADOS PARA «' + $('q').value.toUpperCase() + '» — LA REAL PRIMERO';
   } else {
     arr.sort((a,b) => b.created - a.created);
@@ -342,14 +360,14 @@ function render(){
     const k = norm(t.symbol) || norm(t.name);
     const copies = count.get(k) || 1;
     const isLead = lead.has(t.mint);
-    const v60 = vel(t, 60000);
+    const v120 = vel(t, 120000);
     return `<tr class="${copies > 1 && !isLead ? 'copy' : ''}">
       <td><div class="tname">${escapeHtml(t.name)}${copies > 1 && isLead ? '<span class="badge b-real">LA REAL</span>' : ''}</div><div class="tsym">$${escapeHtml(t.symbol)}${copies > 1 ? ' · ' + copies + ' copias' : ''}</div></td>
       <td class="r">${fmtAge(now - t.created)}</td>
-      <td class="r"><b>${fmt$(t.mcapSol * solUsd)}</b></td>
-      <td class="r hideS">${t.buys}</td>
-      <td class="r hideS">${t.sells}</td>
-      <td class="r ${v60 > 5 ? 'up' : v60 < -5 ? 'dn' : ''}">${v60 >= 0 ? '+' : ''}${Math.round(v60)}%</td>
+      <td class="r"><b>${fmt$(mcOf(t))}</b></td>
+      <td class="r hideS">${t.buys5}</td>
+      <td class="r hideS">${t.sells5}</td>
+      <td class="r ${v120 > 5 ? 'up' : v120 < -5 ? 'dn' : ''}">${v120 >= 0 ? '+' : ''}${Math.round(v120)}%</td>
     </tr>`;
   }).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--mut);padding:18px">Sin resultados todavía…</td></tr>';
 }
@@ -380,7 +398,7 @@ $('posAdd').onclick = async () => {
   if (!mint) return;
   const entryInput = parseFloat($('posEntry').value) || 0;
   let t = tokens.get(mint);
-  let cur = t && solUsd ? t.mcapSol * solUsd : 0;
+  let cur = t ? mcOf(t) : 0;
   let name = t?.name || '?', symbol = t?.symbol || '?';
   if (!cur){
     const d = await dexInfo(mint);
@@ -388,14 +406,12 @@ $('posAdd').onclick = async () => {
   }
   if (!cur){ alert('No encontré esa moneda. Revisa el contrato.'); return; }
   if (!t){
-    tokens.set(mint, { mint, name, symbol, created: Date.now(), mcapSol: solUsd ? cur/solUsd : 0,
-      buys:0, sells:0, volSol:0, creator:'', traders:new Set(), hist:[{t:Date.now(), mc: solUsd ? cur/solUsd : 0}],
-      buyTimes:[], trades60:[], lastTrade: Date.now(), uri:'' });
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({method:'subscribeTokenTrade', keys:[mint]}));
+    tokens.set(mint, { mint, name, symbol, created: Date.now(), mcapSol: 0, mcapUsd: cur,
+      buys5:0, sells5:0, vol5:0, hist:[{t:Date.now(), mc: cur}], lastChange: Date.now(), uri:'' });
   }
   const entry = entryInput > 0 ? entryInput : cur;
   positions.set(mint, { mint, name, symbol, entryUsd: entry, curUsd: cur, peakUsd: Math.max(cur, entry),
-    lastTrade: Date.now(), creatorSold: false, sigLevel: 0, sigTitle: '' });
+    lastChange: Date.now(), sigLevel: 0, sigTitle: '' });
   savePositions();
   $('posMint').value = ''; $('posEntry').value = '';
   renderPositions();
@@ -407,28 +423,22 @@ function exitSignal(p, now){
   const pnl = (cur - entry) / entry * 100;
   const ddPeak = peak > 0 ? (cur - peak) / peak * 100 : 0;
   const t = tokens.get(p.mint);
-  let sellDom = false;
-  if (t){
-    const bv = t.trades60.filter(x => x.side === 'buy').reduce((s,x) => s + x.sol, 0);
-    const sv = t.trades60.filter(x => x.side === 'sell').reduce((s,x) => s + x.sol, 0);
-    const ns = t.trades60.filter(x => x.side === 'sell').length;
-    sellDom = ns >= 3 && sv > bv * 2;
-  }
-  if (p.creatorSold) return {level:3, title:'🔴 SAL AHORA', detail:'el creador de la moneda vendió'};
+  const sellDom = !!t && t.sells5 >= 5 && t.sells5 > t.buys5 * 2;
   if (ddPeak <= -40) return {level:3, title:'🔴 SAL AHORA', detail:'cayó ' + Math.abs(Math.round(ddPeak)) + '% desde el pico (' + fmt$(peak) + ')'};
   if (pnl <= -30) return {level:3, title:'🔴 SAL AHORA', detail:'stop loss: ' + Math.round(pnl) + '% desde tu entrada'};
-  if (sellDom) return {level:3, title:'🔴 SAL AHORA', detail:'presión vendedora fuerte (ventas > 2x compras en 60s)'};
+  if (sellDom) return {level:3, title:'🔴 SAL AHORA', detail:'presión vendedora fuerte (ventas > 2x compras en 5min)'};
   if (ddPeak <= -25) return {level:2, title:'🟡 CUIDADO', detail:'perdiendo fuerza: ' + Math.abs(Math.round(ddPeak)) + '% desde el pico'};
   if (pnl >= 300) return {level:1, title:'🟢 ASEGURA GANANCIAS', detail:'+' + Math.round(pnl) + '% — considera vender la mayor parte'};
   if (pnl >= 100) return {level:1, title:'🟢 ASEGURA', detail:'+' + Math.round(pnl) + '% — saca tu inversión inicial y deja correr el resto'};
-  if (now - (p.lastTrade || now) > 90000) return {level:2, title:'🟡 SIN MOVIMIENTO', detail:'sin trades hace +90s, el interés se apagó'};
+  if (now - (p.lastChange || now) > 180000) return {level:2, title:'🟡 SIN MOVIMIENTO', detail:'precio quieto hace +3min, el interés se apagó'};
   return {level:0, title:'⚪ MANTÉN', detail:(pnl >= 0 ? '+' : '') + Math.round(pnl) + '% desde tu entrada'};
 }
 
 function updatePosition(mint, curUsd, now){
   const p = positions.get(mint);
   if (!p || !curUsd) return;
-  p.curUsd = curUsd; p.lastTrade = now;
+  if (!p.curUsd || Math.abs(curUsd - p.curUsd) / p.curUsd > 0.005) p.lastChange = now;
+  p.curUsd = curUsd;
   if (curUsd > p.peakUsd) p.peakUsd = curUsd;
   const s = exitSignal(p, now);
   if (s.level === 3 && p.sigLevel < 3) beep(520, .2);
@@ -465,30 +475,11 @@ function renderPositions(){
 }
 renderPositions();
 
-// fallback Dexscreener para posiciones graduadas (sin trades en pump.fun)
-setInterval(async () => {
-  const now = Date.now();
-  for (const [mint, p] of positions){
-    const t = tokens.get(mint);
-    if (t && now - (t.lastTrade || 0) < 90000) continue;
-    const d = await dexInfo(mint);
-    if (d.mc > 0){
-      if (p.name === '?'){ p.name = d.name; p.symbol = d.symbol; }
-      updatePosition(mint, d.mc, now);
-    }
-  }
-}, 20000);
-
 // prune old tokens + refresh ages
 setInterval(() => {
   const now = Date.now();
-  const dead = [];
   for (const [mint, t] of tokens){
-    if (now - t.created > PRUNE_MS && !alerted.has(mint) && !positions.has(mint)) dead.push(mint);
-  }
-  if (dead.length && ws && ws.readyState === 1){
-    ws.send(JSON.stringify({method:'unsubscribeTokenTrade', keys: dead}));
-    dead.forEach(m => tokens.delete(m));
+    if (now - t.created > PRUNE_MS && !alerted.has(mint) && !positions.has(mint)) tokens.delete(mint);
   }
   render(); renderAlerts(false);
 }, 5000);
