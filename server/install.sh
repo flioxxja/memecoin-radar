@@ -4,7 +4,7 @@ set -e
 [ "$(id -u)" = "0" ] || { echo "Corre con sudo"; exit 1; }
 
 echo "== Radar de memecoins =="
-apt-get update -qq && apt-get install -y -qq python3-venv curl >/dev/null
+(apt-get update -qq && apt-get install -y -qq python3-venv curl >/dev/null 2>&1) || (dnf install -y -q python3 curl >/dev/null 2>&1) || true
 mkdir -p /opt/radar /etc/apexs
 curl -fsSL https://raw.githubusercontent.com/flioxxja/memecoin-radar/main/server/radar.py -o /opt/radar/radar.py
 [ -d /opt/radar/venv ] || python3 -m venv /opt/radar/venv
@@ -64,7 +64,8 @@ WantedBy=timers.target
 UNIT
 
 systemctl daemon-reload
-systemctl enable --now radar
+systemctl enable radar >/dev/null 2>&1 || true
+systemctl restart radar
 systemctl enable --now radar-update.timer
 sleep 2
 systemctl is-active radar && echo "RADAR ACTIVO" || { journalctl -u radar -n 20 --no-pager; exit 1; }
