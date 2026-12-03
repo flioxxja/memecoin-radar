@@ -146,8 +146,36 @@ def vel(t, window_s, now):
             base = mc; break
     return (t["mcap_usd"] - base) / base * 100 if base else 0.0
 
+def score(t, v60):
+    """Valoracion 0-5 estrellas segun actividad real (no es consejo de compra)."""
+    pts, notes = 0, []
+    b, s_, vol, mc = t["buys5"], t["sells5"], t["vol5"], t["mcap_usd"]
+    if b >= 50: pts += 3
+    elif b >= 25: pts += 2
+    elif b >= 10: pts += 1
+    if vol >= 5000: pts += 3
+    elif vol >= 1000: pts += 2
+    elif vol >= 300: pts += 1
+    tot = b + s_
+    ratio = b / tot if tot else 0
+    if ratio >= 0.65: pts += 2; notes.append("presión compradora")
+    elif ratio >= 0.55: pts += 1
+    elif tot >= 5 and ratio < 0.4: pts -= 1; notes.append("más ventas que compras")
+    if 20 <= v60 <= 300: pts += 1
+    elif v60 > 1000: pts -= 2; notes.append("salto sospechoso")
+    if 5000 <= mc <= 150000: pts += 1; notes.append("zona de despegue")
+    if b >= 25 and vol >= 1000: notes.append("actividad real")
+    stars = max(0, min(5, int(pts / 2 + 0.5)))
+    return stars, " · ".join(notes[:2])
+
 def check_alert(t, now):
     if t["mcap_usd"] <= 0: return
+    # Filtro anti-fake: mcap gigante con volumen ridiculo = par falso
+    if t["mcap_usd"] > 500000 and t["mcap_usd"] > 500 * max(t["vol5"], 1):
+        print("sospechoso (mcap sin volumen)", t["symbol"], fmt_usd(t["mcap_usd"]), "vol5", fmt_usd(t["vol5"]), flush=True)
+        return
+    # Sin actividad real no hay alerta (ruido de 1-2 trades)
+    if t["vol5"] < 300 or (t["buys5"] + t["sells5"]) < 5: return
     v120, v60 = vel(t, 120, now), vel(t, 60, now)
     level, why = 0, ""
     if v120 >= 100: level, why = 2, f"DESPEGA +{round(v120)}% en ~2min"
@@ -155,6 +183,8 @@ def check_alert(t, now):
     elif t["buys5"] >= 25 and v60 > 10: level, why = 1, f"{t['buys5']} compras en 5min y subiendo"
     elif t["mcap_usd"] >= 25000: level, why = 1, f"Cruzó {fmt_usd(t['mcap_usd'])}"
     if not level: return
+    stars, note = score(t, v60)
+    star_txt = "⭐" * stars + "☆" * (5 - stars) + f" ({stars}/5)" + (f" · {note}" if note else "")
     prev = alerted.get(t["mint"])
     if prev and level <= prev[0] and now - prev[1] <= 120: return
     alerted[t["mint"]] = (level, now)
@@ -163,6 +193,7 @@ def check_alert(t, now):
     tg_send(
         f"{'🚀' if level == 2 else '🚨'} <b>{why}</b>\n"
         f"<b>{esc(t['name'])}</b> (${esc(t['symbol'])})\n"
+        f"{star_txt}\n"
         f"MCAP: <b>{fmt_usd(t['mcap_usd'])}</b> · edad {age}s\n"
         f"Compras 5m {t['buys5']} · Ventas 5m {t['sells5']} · Vol 5m {fmt_usd(t['vol5'])}\n"
         + pump_links(t["mint"])

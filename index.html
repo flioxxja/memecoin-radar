@@ -264,9 +264,30 @@ function vel(t, windowMs){
   return (mcOf(t) - base.mc) / base.mc * 100;
 }
 
+function score(t, v60){
+  let pts = 0; const notes = [];
+  const b = t.buys5, s_ = t.sells5, vol = t.vol5, mc = mcOf(t);
+  if (b >= 50) pts += 3; else if (b >= 25) pts += 2; else if (b >= 10) pts += 1;
+  if (vol >= 5000) pts += 3; else if (vol >= 1000) pts += 2; else if (vol >= 300) pts += 1;
+  const tot = b + s_, ratio = tot ? b / tot : 0;
+  if (ratio >= 0.65){ pts += 2; notes.push('presión compradora'); }
+  else if (ratio >= 0.55) pts += 1;
+  else if (tot >= 5 && ratio < 0.4){ pts -= 1; notes.push('más ventas que compras'); }
+  if (v60 >= 20 && v60 <= 300) pts += 1;
+  else if (v60 > 1000){ pts -= 2; notes.push('salto sospechoso'); }
+  if (mc >= 5000 && mc <= 150000){ pts += 1; notes.push('zona de despegue'); }
+  if (b >= 25 && vol >= 1000) notes.push('actividad real');
+  const stars = Math.max(0, Math.min(5, Math.round(pts / 2)));
+  return {stars, note: notes.slice(0, 2).join(' · ')};
+}
+
 function checkAlert(t, now){
   const mcUsd = mcOf(t);
   if (!mcUsd) return;
+  // Filtro anti-fake: mcap gigante con volumen ridículo = par falso
+  if (mcUsd > 500000 && mcUsd > 500 * Math.max(t.vol5, 1)) return;
+  // Sin actividad real no hay alerta
+  if (t.vol5 < 300 || (t.buys5 + t.sells5) < 5) return;
   const v120 = vel(t, 120000), v60 = vel(t, 60000);
   let level = 0, why = '';
   if (v120 >= 100){ level = 2; why = 'DESPEGA +' + Math.round(v120) + '% en ~2min'; }
@@ -276,7 +297,8 @@ function checkAlert(t, now){
   if (!level) return;
   const prev = alerted.get(t.mint);
   if (!prev || level > prev.level || now - prev.at > 120000){
-    alerted.set(t.mint, {level, at: now, why});
+    const sc = score(t, v60);
+    alerted.set(t.mint, {level, at: now, why, stars: sc.stars, note: sc.note});
     beep(level === 2 ? 990 : 740, .15);
     renderAlerts(true);
   }
@@ -334,6 +356,7 @@ function renderAlerts(flash){
         </div>
         <div class="mc"><div class="v">${fmt$(mcOf(t))}</div><div class="s">MCAP</div></div>
       </div>
+      <div class="stats"><span>${'⭐'.repeat(a.stars || 0)}${'☆'.repeat(5 - (a.stars || 0))} <b>${a.stars || 0}/5</b>${a.note ? ' · ' + escapeHtml(a.note) : ''}</span></div>
       <div class="stats">
         <span>Compras 5m <b>${t.buys5}</b></span><span>Ventas 5m <b>${t.sells5}</b></span>
         <span>Vol 5m <b>${fmt$(t.vol5)}</b></span>
