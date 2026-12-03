@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>RADAR — Memecoins en vivo</title>
+<style>
+  :root{
+    --bg:#05070a; --panel:#0b0f14; --panel2:#10161e; --line:#1c2633;
+    --txt:#e8f0f8; --mut:#7d8fa3; --cy:#22d3ee; --gr:#2ee66b; --rd:#ff4d5e; --yl:#ffd166;
+  }
+  *{box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent}
+  body{background:var(--bg); color:var(--txt); font-family:-apple-system,'Segoe UI',Inter,Roboto,sans-serif; font-size:14px; padding-bottom:40px}
+  header{position:sticky; top:0; z-index:10; background:rgba(5,7,10,.92); backdrop-filter:blur(10px); border-bottom:1px solid var(--line); padding:10px 12px}
+  .hrow{display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+  h1{font-size:18px; letter-spacing:.14em; font-weight:900}
+  h1 span{color:var(--cy)}
+  .pill{font-size:11px; padding:3px 9px; border-radius:99px; border:1px solid var(--line); color:var(--mut); font-variant-numeric:tabular-nums}
+  .pill b{color:var(--txt)}
+  .dot{display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--rd); margin-right:5px; vertical-align:middle}
+  .dot.on{background:var(--gr); box-shadow:0 0 8px var(--gr)}
+  .search{margin-top:10px; display:flex; gap:8px}
+  .search input{flex:1; background:var(--panel2); border:1px solid var(--line); border-radius:10px; color:var(--txt); padding:11px 12px; font-size:15px; outline:none}
+  .search input:focus{border-color:var(--cy)}
+  .btn{background:var(--panel2); border:1px solid var(--line); color:var(--txt); border-radius:10px; padding:0 14px; font-size:13px; cursor:pointer; white-space:nowrap}
+  .btn.on{border-color:var(--cy); color:var(--cy)}
+  main{padding:12px; max-width:1100px; margin:0 auto}
+  h2{font-size:12px; letter-spacing:.2em; color:var(--mut); margin:18px 2px 8px; font-weight:800}
+  h2 .n{color:var(--cy)}
+  .alerts{display:flex; flex-direction:column; gap:8px}
+  .empty{color:var(--mut); font-size:13px; padding:14px; border:1px dashed var(--line); border-radius:12px; text-align:center}
+  .card{background:linear-gradient(180deg,var(--panel2),var(--panel)); border:1px solid var(--line); border-radius:14px; padding:12px; position:relative; overflow:hidden}
+  .card.hot{border-color:var(--cy); box-shadow:0 0 0 1px var(--cy), 0 0 24px rgba(34,211,238,.18)}
+  .card.flash{animation:flash .7s ease-out}
+  @keyframes flash{0%{background:#164e5e}100%{}}
+  .crow{display:flex; align-items:center; gap:10px}
+  .ava{width:38px; height:38px; border-radius:10px; background:#16202c; flex:none; display:flex; align-items:center; justify-content:center; font-weight:900; color:var(--cy); font-size:13px; overflow:hidden}
+  .ava img{width:100%; height:100%; object-fit:cover}
+  .nm{font-weight:800; font-size:15px; line-height:1.15; word-break:break-word}
+  .tk{color:var(--mut); font-size:12px}
+  .mc{margin-left:auto; text-align:right; flex:none}
+  .mc .v{font-weight:900; font-size:16px; font-variant-numeric:tabular-nums}
+  .mc .s{font-size:11px; color:var(--mut)}
+  .stats{display:flex; gap:12px; margin-top:9px; font-size:12px; color:var(--mut); flex-wrap:wrap; font-variant-numeric:tabular-nums}
+  .stats b{color:var(--txt)}
+  .up{color:var(--gr)!important; font-weight:800}
+  .dn{color:var(--rd)!important; font-weight:800}
+  .badge{font-size:10px; font-weight:900; letter-spacing:.08em; padding:3px 8px; border-radius:6px; margin-left:8px; vertical-align:middle}
+  .b-real{background:var(--cy); color:#04222b}
+  .b-copy{background:#2a3644; color:var(--mut)}
+  .b-move{background:var(--yl); color:#3a2c00}
+  .b-fly{background:var(--gr); color:#04330f}
+  .links{display:flex; gap:8px; margin-top:10px}
+  .links a{flex:1; text-align:center; text-decoration:none; color:var(--txt); background:#131c27; border:1px solid var(--line); padding:8px 4px; border-radius:9px; font-size:12px; font-weight:700}
+  .links a:active{background:#1b2836}
+  table{width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--line); border-radius:14px; overflow:hidden}
+  th{font-size:10px; letter-spacing:.12em; color:var(--mut); text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); font-weight:800}
+  td{padding:9px 8px; border-bottom:1px solid #121a24; font-size:13px; vertical-align:middle; font-variant-numeric:tabular-nums}
+  tr:last-child td{border-bottom:none}
+  tr.copy td{opacity:.45}
+  .tname{font-weight:700; max-width:150px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .tsym{color:var(--mut); font-size:11px}
+  .r{text-align:right}
+  footer{max-width:1100px; margin:22px auto 0; padding:0 12px; color:var(--mut); font-size:11px; line-height:1.6}
+  @media(max-width:560px){ .hideS{display:none} .tname{max-width:100px} }
+</style>
+</head>
+<body>
+<header>
+  <div class="hrow">
+    <h1>RADAR<span>.</span></h1>
+    <span class="pill"><span class="dot" id="dot"></span><span id="conn">conectando…</span></span>
+    <span class="pill">SOL <b id="solpx">—</b></span>
+    <span class="pill">nuevas/min <b id="rate">0</b></span>
+    <span class="pill">vigiladas <b id="watch">0</b></span>
+  </div>
+  <div class="search">
+    <input id="q" type="search" placeholder="Buscar palabra clave… (ej: Messi, GTA, HANTA)" autocomplete="off">
+    <button class="btn" id="snd">🔕 Sonido</button>
+  </div>
+</header>
+
+<main>
+  <h2>🚨 EMPIEZA A MOVERSE <span class="n" id="na"></span></h2>
+  <div class="alerts" id="alerts"><div class="empty">Escuchando el stream… cuando una moneda despegue, aparece aquí al instante.</div></div>
+
+  <h2 id="feedTitle">⚡ NUEVAS EN VIVO</h2>
+  <table>
+    <thead><tr>
+      <th>MONEDA</th><th class="r">EDAD</th><th class="r">MCAP</th>
+      <th class="r hideS">COMPRAS</th><th class="r hideS">VENTAS</th><th class="r">VELOCIDAD 60s</th>
+    </tr></thead>
+    <tbody id="feed"></tbody>
+  </table>
+
+  <footer>
+    Stream en tiempo real de pump.fun (PumpPortal) — detección instantánea, sin enfriamiento.
+    <b>LA REAL</b> = la copia con más market cap entre las que comparten nombre; el resto son copias.
+    Esto es un radar de datos, no consejo financiero: la gran mayoría de memecoins termina en −99%. DYOR.
+  </footer>
+</main>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const tokens = new Map();       // mint -> token state
+const alerted = new Map();      // mint -> {level, at}
+let solUsd = 0, soundOn = false, audioCtx = null;
+let createsLastMin = [];
+const PRUNE_MS = 20 * 60 * 1000;
+
+const fmt$ = v => {
+  if (!isFinite(v)) return '—';
+  if (v >= 1e6) return '$' + (v/1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return '$' + (v/1e3).toFixed(1) + 'K';
+  return '$' + v.toFixed(0);
+};
+const fmtAge = ms => {
+  const s = Math.floor(ms/1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s/60);
+  return m + 'm ' + (s%60) + 's';
+};
+const norm = s => (s||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+
+function beep(freq=880, dur=0.12){
+  if (!soundOn) return;
+  try{
+    audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = freq; o.type = 'sine';
+    g.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + dur);
+  }catch(e){}
+}
+$('snd').onclick = () => {
+  soundOn = !soundOn;
+  $('snd').textContent = soundOn ? '🔔 Sonido' : '🔕 Sonido';
+  $('snd').classList.toggle('on', soundOn);
+  if (soundOn) beep(660, .08);
+};
+
+async function loadSol(){
+  try{
+    const r = await fetch('https://api.dexscreener.com/latest/dex/tokens/So11111111111111111111111111111111111111112');
+    const j = await r.json();
+    const p = (j.pairs||[]).sort((a,b)=>(b.liquidity?.usd||0)-(a.liquidity?.usd||0))[0];
+    if (p) { solUsd = parseFloat(p.priceUsd); $('solpx').textContent = '$' + solUsd.toFixed(2); }
+  }catch(e){}
+}
+loadSol(); setInterval(loadSol, 30000);
+
+let ws;
+function connect(){
+  ws = new WebSocket('wss://pumpportal.fun/api/data');
+  ws.onopen = () => {
+    $('dot').classList.add('on'); $('conn').textContent = 'en vivo';
+    ws.send(JSON.stringify({method:'subscribeNewToken'}));
+    const mints = [...tokens.keys()];
+    if (mints.length) ws.send(JSON.stringify({method:'subscribeTokenTrade', keys:mints}));
+  };
+  ws.onclose = () => { $('dot').classList.remove('on'); $('conn').textContent = 'reconectando…'; setTimeout(connect, 1500); };
+  ws.onerror = () => { try{ ws.close(); }catch(e){} };
+  ws.onmessage = ev => {
+    let m; try{ m = JSON.parse(ev.data); }catch(e){ return; }
+    if (m.txType === 'create') onCreate(m);
+    else if (m.txType === 'buy' || m.txType === 'sell') onTrade(m);
+  };
+}
+connect();
+
+function onCreate(m){
+  if (!m.mint || tokens.has(m.mint)) return;
+  const now = Date.now();
+  createsLastMin.push(now);
+  tokens.set(m.mint, {
+    mint: m.mint, name: m.name || '?', symbol: m.symbol || '?',
+    created: now, mcapSol: m.marketCapSol || 0,
+    buys: m.initialBuy ? 1 : 0, sells: 0, volSol: m.solAmount || 0,
+    traders: new Set(m.traderPublicKey ? [m.traderPublicKey] : []),
+    hist: [{t: now, mc: m.marketCapSol || 0}],
+    buyTimes: m.initialBuy ? [now] : [],
+    uri: m.uri || ''
+  });
+  ws.send(JSON.stringify({method:'subscribeTokenTrade', keys:[m.mint]}));
+  render();
+}
+
+function onTrade(m){
+  const t = tokens.get(m.mint);
+  if (!t) return;
+  const now = Date.now();
+  if (typeof m.marketCapSol === 'number') t.mcapSol = m.marketCapSol;
+  t.volSol += m.solAmount || 0;
+  if (m.traderPublicKey) t.traders.add(m.traderPublicKey);
+  if (m.txType === 'buy'){ t.buys++; t.buyTimes.push(now); } else t.sells++;
+  t.hist.push({t: now, mc: t.mcapSol});
+  while (t.hist.length > 2 && now - t.hist[0].t > 120000) t.hist.shift();
+  while (t.buyTimes.length && now - t.buyTimes[0] > 60000) t.buyTimes.shift();
+  checkAlert(t, now);
+  renderSoon();
+}
+
+function vel(t, windowMs){
+  const now = Date.now();
+  let base = null;
+  for (const h of t.hist){ if (now - h.t <= windowMs){ base = h; break; } }
+  if (!base || base.mc <= 0) return 0;
+  return (t.mcapSol - base.mc) / base.mc * 100;
+}
+
+function checkAlert(t, now){
+  const v60 = vel(t, 60000), v30 = vel(t, 30000);
+  const buys30 = t.buyTimes.filter(x => now - x <= 30000).length;
+  const mcUsd = t.mcapSol * solUsd;
+  let level = 0, why = '';
+  if (v60 >= 100){ level = 2; why = 'DESPEGA +' + Math.round(v60) + '% en 60s'; }
+  else if (v30 >= 40){ level = 1; why = 'SE MUEVE +' + Math.round(v30) + '% en 30s'; }
+  else if (buys30 >= 8){ level = 1; why = buys30 + ' compras en 30s'; }
+  else if (mcUsd >= 25000){ level = 1; why = 'Cruzó ' + fmt$(mcUsd); }
+  if (!level) return;
+  const prev = alerted.get(t.mint);
+  if (!prev || level > prev.level || now - prev.at > 120000){
+    alerted.set(t.mint, {level, at: now, why});
+    beep(level === 2 ? 990 : 740, .15);
+    renderAlerts(true);
+  }
+}
+
+// leader among same-name copies
+function leaders(){
+  const groups = new Map();
+  for (const t of tokens.values()){
+    const k = norm(t.symbol) || norm(t.name);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(t);
+  }
+  const lead = new Set(), count = new Map();
+  for (const [k, arr] of groups){
+    arr.sort((a,b) => b.mcapSol - a.mcapSol);
+    lead.add(arr[0].mint); count.set(k, arr.length);
+  }
+  return {lead, count};
+}
+
+function links(t){
+  return `<div class="links">
+    <a href="https://dexscreener.com/solana/${t.mint}" target="_blank" rel="noopener">Dexscreener</a>
+    <a href="https://pump.fun/coin/${t.mint}" target="_blank" rel="noopener">pump.fun</a>
+    <a href="https://solscan.io/token/${t.mint}" target="_blank" rel="noopener">Solscan</a>
+  </div>`;
+}
+
+function renderAlerts(flash){
+  const {lead, count} = leaders();
+  const arr = [...alerted.entries()]
+    .map(([mint, a]) => ({t: tokens.get(mint), a}))
+    .filter(x => x.t)
+    .sort((x,y) => y.a.at - x.a.at).slice(0, 12);
+  $('na').textContent = arr.length ? '(' + arr.length + ')' : '';
+  if (!arr.length){
+    $('alerts').innerHTML = '<div class="empty">Escuchando el stream… cuando una moneda despegue, aparece aquí al instante.</div>';
+    return;
+  }
+  $('alerts').innerHTML = arr.map(({t, a}, i) => {
+    const k = norm(t.symbol) || norm(t.name);
+    const copies = count.get(k) || 1;
+    const isLead = lead.has(t.mint);
+    const v60 = vel(t, 60000);
+    return `<div class="card hot ${flash && i === 0 ? 'flash' : ''}">
+      <div class="crow">
+        <div class="ava">${(t.symbol||'?').slice(0,2).toUpperCase()}</div>
+        <div>
+          <div class="nm">${escapeHtml(t.name)}${copies > 1 ? (isLead ? '<span class="badge b-real">LA REAL · ' + copies + ' copias</span>' : '<span class="badge b-copy">COPIA</span>') : ''}<span class="badge ${a.level === 2 ? 'b-fly' : 'b-move'}">${a.why}</span></div>
+          <div class="tk">$${escapeHtml(t.symbol)} · hace ${fmtAge(Date.now() - t.created)}</div>
+        </div>
+        <div class="mc"><div class="v">${fmt$(t.mcapSol * solUsd)}</div><div class="s">${t.mcapSol.toFixed(1)} SOL</div></div>
+      </div>
+      <div class="stats">
+        <span>Compras <b>${t.buys}</b></span><span>Ventas <b>${t.sells}</b></span>
+        <span>Traders <b>${t.traders.size}</b></span><span>Vol <b>${t.volSol.toFixed(1)} SOL</b></span>
+        <span class="${v60 >= 0 ? 'up' : 'dn'}">${v60 >= 0 ? '+' : ''}${Math.round(v60)}% / 60s</span>
+      </div>
+      ${links(t)}
+    </div>`;
+  }).join('');
+}
+
+function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+let renderTimer = null;
+function renderSoon(){ if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; render(); }, 400); }
+
+function render(){
+  const now = Date.now();
+  createsLastMin = createsLastMin.filter(x => now - x <= 60000);
+  $('rate').textContent = createsLastMin.length;
+  $('watch').textContent = tokens.size;
+
+  const q = norm($('q').value);
+  const {lead, count} = leaders();
+  let arr = [...tokens.values()];
+  if (q){
+    arr = arr.filter(t => norm(t.name).includes(q) || norm(t.symbol).includes(q));
+    arr.sort((a,b) => b.mcapSol - a.mcapSol);
+    $('feedTitle').textContent = '🔎 RESULTADOS PARA «' + $('q').value.toUpperCase() + '» — LA REAL PRIMERO';
+  } else {
+    arr.sort((a,b) => b.created - a.created);
+    $('feedTitle').textContent = '⚡ NUEVAS EN VIVO';
+  }
+  arr = arr.slice(0, 60);
+  $('feed').innerHTML = arr.map(t => {
+    const k = norm(t.symbol) || norm(t.name);
+    const copies = count.get(k) || 1;
+    const isLead = lead.has(t.mint);
+    const v60 = vel(t, 60000);
+    return `<tr class="${copies > 1 && !isLead ? 'copy' : ''}">
+      <td><div class="tname">${escapeHtml(t.name)}${copies > 1 && isLead ? '<span class="badge b-real">LA REAL</span>' : ''}</div><div class="tsym">$${escapeHtml(t.symbol)}${copies > 1 ? ' · ' + copies + ' copias' : ''}</div></td>
+      <td class="r">${fmtAge(now - t.created)}</td>
+      <td class="r"><b>${fmt$(t.mcapSol * solUsd)}</b></td>
+      <td class="r hideS">${t.buys}</td>
+      <td class="r hideS">${t.sells}</td>
+      <td class="r ${v60 > 5 ? 'up' : v60 < -5 ? 'dn' : ''}">${v60 >= 0 ? '+' : ''}${Math.round(v60)}%</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--mut);padding:18px">Sin resultados todavía…</td></tr>';
+}
+
+$('q').addEventListener('input', render);
+
+// prune old tokens + refresh ages
+setInterval(() => {
+  const now = Date.now();
+  const dead = [];
+  for (const [mint, t] of tokens){
+    if (now - t.created > PRUNE_MS && !alerted.has(mint)) dead.push(mint);
+  }
+  if (dead.length && ws && ws.readyState === 1){
+    ws.send(JSON.stringify({method:'unsubscribeTokenTrade', keys: dead}));
+    dead.forEach(m => tokens.delete(m));
+  }
+  render(); renderAlerts(false);
+}, 5000);
+</script>
+</body>
+</html>
