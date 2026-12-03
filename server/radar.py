@@ -117,13 +117,17 @@ def check_alert(t, now):
     alerted[t["mint"]] = (level, now)
     age = int(now - t["created"])
     emoji = "🚀" if level == 2 else "🚨"
+    pump_url = f"https://pump.fun/coin/{t['mint']}"
+    phantom_url = "https://phantom.app/ul/browse/" + urllib.parse.quote(pump_url, safe="")
     tg_send(
         f"{emoji} <b>{why}</b>\n"
         f"<b>{t['name']}</b> (${t['symbol']})\n"
         f"MCAP: <b>{fmt_usd(mc_usd)}</b> · {t['mcap']:.1f} SOL · edad {age}s\n"
         f"Compras {t['buys']} · Ventas {t['sells']} · Traders {len(t['traders'])} · Vol {t['vol']:.1f} SOL\n"
-        f"<a href='https://dexscreener.com/solana/{t['mint']}'>Dexscreener</a> · "
-        f"<a href='https://pump.fun/coin/{t['mint']}'>pump.fun</a>"
+        f"Contrato (toca para copiar):\n<code>{t['mint']}</code>\n"
+        f"🟢 <a href='{pump_url}'>Comprar en pump.fun</a>\n"
+        f"👻 <a href='{phantom_url}'>Abrir en Phantom</a>\n"
+        f"📊 <a href='https://dexscreener.com/solana/{t['mint']}'>Dexscreener</a>"
     )
     print("ALERTA", t["symbol"], why, flush=True)
 

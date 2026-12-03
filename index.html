@@ -245,10 +245,13 @@ function leaders(){
 }
 
 function links(t){
-  return `<div class="links">
+  const pump = 'https://pump.fun/coin/' + t.mint;
+  const phantom = 'https://phantom.app/ul/browse/' + encodeURIComponent(pump);
+  return `<div class="stats" style="margin-top:8px"><span>Contrato:</span> <b style="word-break:break-all" onclick="navigator.clipboard&&navigator.clipboard.writeText('${t.mint}');this.textContent='¡Copiado!'" title="Toca para copiar">${t.mint.slice(0,8)}…${t.mint.slice(-6)} 📋</b></div>
+  <div class="links">
+    <a href="${pump}" target="_blank" rel="noopener">🟢 Comprar pump.fun</a>
+    <a href="${phantom}" target="_blank" rel="noopener">👻 Phantom</a>
     <a href="https://dexscreener.com/solana/${t.mint}" target="_blank" rel="noopener">Dexscreener</a>
-    <a href="https://pump.fun/coin/${t.mint}" target="_blank" rel="noopener">pump.fun</a>
-    <a href="https://solscan.io/token/${t.mint}" target="_blank" rel="noopener">Solscan</a>
   </div>`;
 }
 
