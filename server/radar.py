@@ -53,6 +53,167 @@ if POS_FILE.exists():
     try: positions = json.loads(POS_FILE.read_text())
     except Exception: positions = {}
 
+# ---------- bot de trading (papel / real via PumpPortal Lightning) ----------
+TRADE_FILE = BASE / "trader.json"
+PP_KEY = os.environ.get("PUMPPORTAL_API_KEY", "")
+PP_WALLET = os.environ.get("PUMPPORTAL_WALLET", "")
+TRADE_SOL = float(os.environ.get("TRADE_SOL", "0.02"))
+MAX_POS = int(os.environ.get("TRADE_MAX_POS", "3"))
+DAILY_LOSS = float(os.environ.get("TRADE_DAILY_LOSS_SOL", "0.1"))
+MIN_STARS = 4
+trader = {"mode": "paper", "paper_sol": 1.0, "positions": {}, "trades": [], "day": "", "day_pnl": 0.0}
+if TRADE_FILE.exists():
+    try: trader.update(json.loads(TRADE_FILE.read_text()))
+    except Exception: pass
+
+def save_trader():
+    TRADE_FILE.write_text(json.dumps(trader, ensure_ascii=False, indent=1))
+
+def trader_day_reset(now):
+    d = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if trader["day"] != d:
+        trader["day"] = d; trader["day_pnl"] = 0.0; save_trader()
+
+def pp_trade(action, mint, amount, in_sol):
+    body = json.dumps({"action": action, "mint": mint, "amount": amount,
+                       "denominatedInSol": "true" if in_sol else "false",
+                       "slippage": 15, "priorityFee": 0.0005,
+                       "pool": "pump" if action == "buy" else "auto"}).encode()
+    req = urllib.request.Request(f"https://pumpportal.fun/api/trade?api-key={PP_KEY}",
+                                 data=body, headers={"Content-Type": "application/json", "User-Agent": "radar/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+def sol_balance():
+    if not PP_WALLET: return None
+    try:
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [PP_WALLET]}).encode()
+        req = urllib.request.Request("https://api.mainnet-beta.solana.com", data=body,
+                                     headers={"Content-Type": "application/json", "User-Agent": "radar/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            j = json.loads(r.read().decode())
+        return ((j.get("result") or {}).get("value") or 0) / 1e9
+    except Exception:
+        return None
+
+def log_trade(side, pos, sol, mc, sig="", pnl=None):
+    trader["trades"].append({"ts": int(time.time()), "mint": pos["mint"], "symbol": pos.get("symbol", "?"),
+        "side": side, "sol": round(sol, 6), "mc": round(mc, 2), "mode": pos.get("mode", trader["mode"]),
+        "sig": sig, "pnl_sol": (round(pnl, 6) if pnl is not None else None)})
+    trader["trades"] = trader["trades"][-200:]
+    save_trader()
+
+def trader_maybe_buy(t, stars, now):
+    if trader["mode"] == "off": return
+    trader_day_reset(now)
+    mint = t["mint"]
+    if mint in trader["positions"]: return
+    if len(trader["positions"]) >= MAX_POS: return
+    if stars < MIN_STARS: return
+    if now - t["created"] > 180: return
+    if not (3000 <= t["mcap_usd"] <= 150000): return
+    if t["vol5"] < 1000: return
+    if trader["day_pnl"] <= -DAILY_LOSS: return
+    mc = t["mcap_usd"]
+    mode = trader["mode"]
+    if mode == "paper":
+        if trader["paper_sol"] < TRADE_SOL: return
+        trader["paper_sol"] -= TRADE_SOL
+        sig = "paper"
+    else:
+        if not PP_KEY: return
+        try:
+            res = pp_trade("buy", mint, TRADE_SOL, True)
+            sig = res.get("signature") or res.get("txid") or ""
+            if not sig: raise RuntimeError(str(res)[:200])
+        except Exception as e:
+            print("buy error", mint, e, flush=True)
+            tg_send(f"⚠️ Bot: compra sin confirmación en {esc(t['symbol'])}: {esc(str(e)[:150])}\nSi fue timeout, la compra pudo haber entrado: revisa tu wallet en pump.fun.")
+            return
+    pos = {"mint": mint, "name": t["name"], "symbol": t["symbol"], "mode": mode,
+           "entry_mc": mc, "entry_sol": TRADE_SOL, "peak_mc": mc, "last_mc": mc,
+           "opened": now, "last_change": now, "tp1": False, "retries": 0}
+    trader["positions"][mint] = pos
+    log_trade("buy", pos, TRADE_SOL, mc, sig)
+    tag = "📝 PAPER" if mode == "paper" else "🤖 REAL"
+    link = f"\nhttps://solscan.io/tx/{sig}" if sig and sig != "paper" else ""
+    tg_send(f"{tag} <b>COMPRA</b> {esc(t['name'])} (${esc(t['symbol'])})\n{TRADE_SOL} SOL @ MCAP {fmt_usd(mc)} · {stars}⭐{link}")
+    save_trader()
+
+def trader_sell(mint, pct, mc, now, reason):
+    pos = trader["positions"].get(mint)
+    if not pos or mc <= 0: return
+    frac = pct / 100.0
+    entry_part = pos["entry_sol"] * frac
+    value = entry_part * (mc / pos["entry_mc"]) if pos["entry_mc"] else 0
+    if pos.get("mode") == "paper":
+        proceeds = value * 0.99
+        trader["paper_sol"] += proceeds
+        pnl = proceeds - entry_part
+        sig = "paper"
+    else:
+        try:
+            res = pp_trade("sell", mint, f"{pct}%", False)
+            sig = res.get("signature") or res.get("txid") or ""
+            if not sig: raise RuntimeError(str(res)[:200])
+            pnl = value * 0.99 - entry_part
+        except Exception as e:
+            pos["retries"] = pos.get("retries", 0) + 1
+            print("sell error", mint, e, flush=True)
+            if pos["retries"] >= 3:
+                tg_send(f"⚠️ Bot: no pude vender {esc(pos['symbol'])} tras 3 intentos: {esc(str(e)[:150])}\nVéndela manual en pump.fun.")
+                pos["retries"] = 0
+            save_trader()
+            return
+    trader["day_pnl"] += pnl
+    log_trade("sell", pos, value, mc, sig, pnl)
+    tag = "📝 PAPER" if pos.get("mode") == "paper" else "🤖 REAL"
+    link = f"\nhttps://solscan.io/tx/{sig}" if sig and sig != "paper" else ""
+    tg_send(f"{tag} <b>VENTA {pct}%</b> {esc(pos['name'])} (${esc(pos['symbol'])})\n{reason} · MCAP {fmt_usd(mc)} · P&L {pnl:+.4f} SOL{link}")
+    if pct >= 100:
+        trader["positions"].pop(mint, None)
+    else:
+        pos["entry_sol"] -= entry_part
+        pos["tp1"] = True
+    save_trader()
+
+def trader_check_exits(mint, mc, now):
+    pos = trader["positions"].get(mint)
+    if not pos or mc <= 0: return
+    if pos.get("last_mc", 0) > 0 and mc > pos["last_mc"] * 20:
+        print("glitch retenido en posicion", pos["symbol"], flush=True)
+        return
+    if mc > pos["peak_mc"]: pos["peak_mc"] = mc
+    prev_mc = pos.get("last_mc", mc)
+    if prev_mc <= 0 or abs(mc - prev_mc) / prev_mc > 0.005: pos["last_change"] = now
+    pos["last_mc"] = mc
+    pnl_pct = (mc - pos["entry_mc"]) / pos["entry_mc"] * 100 if pos["entry_mc"] else 0
+    dd_peak = (mc - pos["peak_mc"]) / pos["peak_mc"] * 100 if pos["peak_mc"] else 0
+    if pnl_pct >= 300:
+        trader_sell(mint, 100, mc, now, f"take profit +{round(pnl_pct)}%")
+    elif pnl_pct >= 100 and not pos.get("tp1"):
+        trader_sell(mint, 50, mc, now, f"take profit parcial +{round(pnl_pct)}%")
+    elif dd_peak <= -40:
+        trader_sell(mint, 100, mc, now, f"trailing stop {round(dd_peak)}% desde pico")
+    elif pnl_pct <= -30:
+        trader_sell(mint, 100, mc, now, f"stop loss {round(pnl_pct)}%")
+    elif now - pos.get("last_change", now) > 180:
+        trader_sell(mint, 100, mc, now, "sin movimiento +3min")
+    elif now - pos["opened"] > 1800:
+        trader_sell(mint, 100, mc, now, "tiempo máximo 30min")
+    else:
+        save_trader()
+
+async def fast_poll_loop():
+    while True:
+        await asyncio.sleep(5)
+        if not trader["positions"]: continue
+        now = time.time()
+        data = await asyncio.to_thread(dex_batch, list(trader["positions"].keys()))
+        for mint, d in data.items():
+            if d["mc"] > 0:
+                trader_check_exits(mint, d["mc"], now)
+
 def save_positions():
     POS_FILE.write_text(json.dumps(positions, ensure_ascii=False, indent=1))
 
@@ -199,6 +360,7 @@ def check_alert(t, now):
         + pump_links(t["mint"])
     )
     print("ALERTA", t["symbol"], why, flush=True)
+    trader_maybe_buy(t, stars, now)
 
 # ---------- escaner de salida ----------
 def exit_signal(pos, now):
@@ -302,6 +464,8 @@ HELP = ("<b>RADAR — comandos</b>\n"
         "/posiciones — tus posiciones con señal actual\n"
         "/dejar &lt;contrato&gt; — deja de vigilar\n"
         "/estado — salud del radar (stream, polls, alertas)\n"
+        "/bot — bot de trading (papel/real/off/panico)\n"
+        "/trades — historial del bot\n"
         "/ayuda — esto")
 
 async def handle_command(text):
@@ -323,7 +487,7 @@ async def handle_command(text):
             f"Monedas en seguimiento ahora: {len(tokens)}\n"
             f"Alertas enviadas: {stats['alerts']} · Reconexiones: {stats['reconnects']}\n"
             f"SOL: ${sol_usd:.2f} · Encendido hace {up // 3600}h {(up % 3600) // 60}m\n"
-            f"Posiciones vigiladas: {len(positions)}")
+            f"Posiciones vigiladas: {len(positions)} · Bot: {trader['mode']} ({len(trader['positions'])} abiertas, P&L hoy {trader['day_pnl']:+.4f} SOL)")
     elif cmd == "/vigilar" and len(parts) >= 2:
         mint = parts[1].strip()
         mc_dex, name, sym = await asyncio.to_thread(dex_mcap_usd, mint)
@@ -353,6 +517,60 @@ async def handle_command(text):
             pnl = (pos["cur_usd"] - pos["entry_usd"]) / pos["entry_usd"] * 100 if pos["entry_usd"] else 0
             lines.append(f"\n{title} — <b>{esc(str(pos.get('name','?')))}</b> (${esc(str(pos.get('symbol','?')))})\n{pnl:+.0f}% · {fmt_usd(pos['entry_usd'])} → {fmt_usd(pos['cur_usd'])} · {detail}")
         tg_send("\n".join(lines))
+    elif cmd == "/bot":
+        arg = parts[1].lower() if len(parts) >= 2 else ""
+        if arg in ("papel", "paper"):
+            trader["mode"] = "paper"; save_trader()
+            tg_send("📝 Bot en modo PAPEL: compra/vende virtual, sin dinero real.")
+        elif arg == "real":
+            if not PP_KEY:
+                tg_send("⚠️ Falta la API key de PumpPortal en el servidor (PUMPPORTAL_API_KEY en /etc/apexs/radar.env). Sin eso el bot no puede operar real.")
+            else:
+                trader["mode"] = "real"; save_trader()
+                bal = await asyncio.to_thread(sol_balance)
+                btxt = f" Balance wallet: {bal:.4f} SOL." if bal is not None else ""
+                tg_send(f"🤖 Bot en modo REAL: {TRADE_SOL} SOL por compra, máx {MAX_POS} posiciones, stop diario -{DAILY_LOSS} SOL.{btxt}\n/bot off apaga entradas · /bot panico vende todo.")
+        elif arg == "off":
+            trader["mode"] = "off"; save_trader()
+            tg_send("⏸️ Bot apagado: no compra más. Las posiciones abiertas siguen con salidas automáticas.")
+        elif arg in ("panico", "pánico"):
+            now = time.time()
+            for mint in list(trader["positions"].keys()):
+                t = tokens.get(mint)
+                mc = t["mcap_usd"] if t and t["mcap_usd"] > 0 else trader["positions"][mint]["entry_mc"]
+                trader_sell(mint, 100, mc, now, "venta de pánico manual")
+            tg_send("🚨 Pánico ejecutado: vendí todo lo abierto.")
+        else:
+            bal = await asyncio.to_thread(sol_balance) if trader["mode"] == "real" else None
+            lines = [f"<b>BOT — {trader['mode'].upper()}</b>",
+                     f"Por compra: {TRADE_SOL} SOL · máx posiciones {MAX_POS} · entrada mín {MIN_STARS}⭐",
+                     f"P&L hoy: {trader['day_pnl']:+.4f} SOL (límite -{DAILY_LOSS})",
+                     f"Balance papel: {trader['paper_sol']:.4f} SOL" + (f" · wallet real: {bal:.4f} SOL" if bal is not None else ""),
+                     f"Posiciones abiertas: {len(trader['positions'])}"]
+            for mint, pos in trader["positions"].items():
+                t = tokens.get(mint)
+                cur = t["mcap_usd"] if t and t["mcap_usd"] > 0 else pos["entry_mc"]
+                pnl = (cur - pos["entry_mc"]) / pos["entry_mc"] * 100 if pos["entry_mc"] else 0
+                lines.append(f"• {esc(pos['symbol'])} {pnl:+.0f}% · entrada {fmt_usd(pos['entry_mc'])} → {fmt_usd(cur)} [{pos.get('mode','?')}]")
+            lines.append("\n/bot papel · /bot real · /bot off · /bot panico · /trades")
+            tg_send("\n".join(lines))
+    elif cmd == "/trades":
+        if not trader["trades"]:
+            tg_send("Sin trades todavía.")
+        else:
+            lines = ["<b>Últimos trades:</b>"]
+            for tr in trader["trades"][-10:][::-1]:
+                pnl = f" · P&L {tr['pnl_sol']:+.4f} SOL" if tr.get("pnl_sol") is not None else ""
+                lines.append(f"{'🟢' if tr['side'] == 'buy' else '🔴'} {tr['side'].upper()} {esc(tr['symbol'])} {tr['sol']} SOL @ {fmt_usd(tr['mc'])} [{tr['mode']}]{pnl}")
+            tg_send("\n".join(lines))
+    elif cmd == "/vender" and len(parts) >= 2:
+        mint = parts[1].strip()
+        if mint in trader["positions"]:
+            t = tokens.get(mint)
+            mc = t["mcap_usd"] if t and t["mcap_usd"] > 0 else trader["positions"][mint]["entry_mc"]
+            trader_sell(mint, 100, mc, time.time(), "venta manual")
+        else:
+            tg_send("Esa moneda no está en las posiciones del bot.")
     elif cmd == "/dejar" and len(parts) >= 2:
         mint = parts[1].strip()
         if positions.pop(mint, None):
@@ -433,7 +651,7 @@ async def heartbeat():
 
 async def main():
     print("Radar arrancando…", flush=True)
-    await asyncio.gather(tg_loop(), sol_loop(), poll_loop(), stream(), watchdog(), heartbeat())
+    await asyncio.gather(tg_loop(), sol_loop(), poll_loop(), fast_poll_loop(), stream(), watchdog(), heartbeat())
 
 if __name__ == "__main__":
     asyncio.run(main())
