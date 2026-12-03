@@ -34,8 +34,38 @@ RestartSec=3
 WantedBy=multi-user.target
 UNIT
 
+# Auto-actualizacion diaria desde GitHub
+cat > /opt/radar/update.sh <<'UPD'
+#!/usr/bin/env bash
+set -e
+curl -fsSL https://raw.githubusercontent.com/flioxxja/memecoin-radar/main/server/radar.py -o /tmp/radar-new.py
+if ! cmp -s /tmp/radar-new.py /opt/radar/radar.py; then
+  cp /tmp/radar-new.py /opt/radar/radar.py
+  systemctl restart radar
+  echo "Radar actualizado: $(date)"
+fi
+UPD
+chmod +x /opt/radar/update.sh
+cat > /etc/systemd/system/radar-update.service <<'UNIT'
+[Unit]
+Description=Actualizar radar desde GitHub
+[Service]
+Type=oneshot
+ExecStart=/opt/radar/update.sh
+UNIT
+cat > /etc/systemd/system/radar-update.timer <<'UNIT'
+[Unit]
+Description=Revision diaria del radar
+[Timer]
+OnCalendar=daily
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+
 systemctl daemon-reload
 systemctl enable --now radar
+systemctl enable --now radar-update.timer
 sleep 2
 systemctl is-active radar && echo "RADAR ACTIVO" || { journalctl -u radar -n 20 --no-pager; exit 1; }
 echo ""
