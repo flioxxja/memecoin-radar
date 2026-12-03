@@ -214,7 +214,11 @@ async function pollDex(){
       const addr = p.baseToken?.address;
       if (!addr || !chunk.includes(addr)) continue;
       const liq = p.liquidity?.usd || 0;
-      if (!best.has(addr) || liq > best.get(addr).liq) best.set(addr, {liq, p});
+      // Para mints de pump.fun manda el par de la bonding curve (dexId
+      // pumpfun): otros pares pueden ser pools falsos con precios
+      // manipulados (mcaps absurdos).
+      const score = liq + (addr.endsWith('pump') && p.dexId === 'pumpfun' ? 1e12 : 0);
+      if (!best.has(addr) || score > best.get(addr).score) best.set(addr, {score, p});
     }
     for (const [addr, {p}] of best){
       let t = tokens.get(addr);
@@ -229,6 +233,13 @@ async function pollDex(){
       if (t.name === '?') t.name = p.baseToken?.name || '?';
       if (t.symbol === '?') t.symbol = p.baseToken?.symbol || '?';
       const prev = t.mcapUsd;
+      // Guardia anti-glitch: salto >50x en un poll = probable par falso;
+      // se acepta solo si el siguiente poll lo confirma.
+      if (prev > 0 && mc > prev * 50){
+        const pend = t.pendingMc || 0;
+        if (!pend || mc < 0.5 * pend || mc > 2 * pend){ t.pendingMc = mc; continue; }
+      }
+      t.pendingMc = 0;
       t.mcapUsd = mc;
       t.buys5 = p.txns?.m5?.buys || 0;
       t.sells5 = p.txns?.m5?.sells || 0;

@@ -113,8 +113,12 @@ def dex_batch(mints):
             addr = (p.get("baseToken") or {}).get("address")
             if addr not in chunk: continue
             liq = (p.get("liquidity") or {}).get("usd") or 0
-            if addr not in best or liq > best[addr][0]:
-                best[addr] = (liq, p)
+            # Para mints de pump.fun manda el par de la bonding curve
+            # (dexId pumpfun): otros pares pueden ser pools falsos con
+            # precios manipulados (mcaps absurdos).
+            score = liq + (1e12 if addr.endswith("pump") and p.get("dexId") == "pumpfun" else 0)
+            if addr not in best or score > best[addr][0]:
+                best[addr] = (score, p)
         for addr, (_, p) in best.items():
             tx = (p.get("txns") or {}).get("m5") or {}
             vol = (p.get("volume") or {}).get("m5") or 0
@@ -239,6 +243,15 @@ async def poll_loop():
             if t["name"] in ("?", ""): t["name"] = d["name"]
             if t["symbol"] in ("?", ""): t["symbol"] = d["symbol"]
             prev_mc = t["mcap_usd"]
+            # Guardia anti-glitch: un salto >50x en un poll suele ser un
+            # par falso; se acepta solo si el siguiente poll lo confirma.
+            if prev_mc > 0 and d["mc"] > prev_mc * 50:
+                pend = t.get("pending_mc", 0)
+                if not pend or not (0.5 * pend <= d["mc"] <= 2 * pend):
+                    t["pending_mc"] = d["mc"]
+                    print("glitch retenido", t["symbol"], fmt_usd(prev_mc), "->", fmt_usd(d["mc"]), flush=True)
+                    continue
+            t["pending_mc"] = 0
             t["mcap_usd"] = d["mc"]; t["buys5"] = d["buys5"]
             t["sells5"] = d["sells5"]; t["vol5"] = d["vol5"]
             if prev_mc <= 0 or abs(d["mc"] - prev_mc) / prev_mc > 0.005:
