@@ -61,22 +61,82 @@ TRADE_SOL = float(os.environ.get("TRADE_SOL", "0.02"))
 MAX_POS = int(os.environ.get("TRADE_MAX_POS", "3"))
 DAILY_LOSS = float(os.environ.get("TRADE_DAILY_LOSS_SOL", "0.1"))
 MIN_STARS = 4
-trader = {"mode": "paper", "paper_sol": 1.0, "positions": {}, "trades": [], "day": "", "day_pnl": 0.0, "keywords": []}
+SEED_KEYWORDS = ["hanta", "gta", "macca", "gato", "quantum", "pepe", "trump", "elon",
+                 "messi", "moodeng", "pnut", "fartcoin", "goat", "giga", "troll",
+                 "chillguy", "neet", "vine", "jobcoin", "hajimi", "baobao", "chihuahua", "agent"]
+trader = {"mode": "paper", "paper_sol": 1.0, "positions": {}, "trades": [], "day": "", "day_pnl": 0.0, "keywords": list(SEED_KEYWORDS)}
 
 def norm_kw(x):
     return "".join(c for c in str(x).lower() if c.isalnum())
 
 def kw_match(t):
-    kws = trader.get("keywords") or []
-    if not kws: return ""
+    """Devuelve (keyword, fuente): fuente 'lista' (tuya) o 'tendencia' (bot)."""
     name_n, sym_n = norm_kw(t.get("name", "")), norm_kw(t.get("symbol", ""))
-    for k in kws:
+    for k in trader.get("keywords") or []:
         if k and (k in name_n or k in sym_n):
-            return k
-    return ""
+            return k, "lista"
+    now = time.time()
+    for k in core_keys(t.get("name", ""), t.get("symbol", "")):
+        if hot_active(k, now):
+            return k, "tendencia"
+    return "", ""
 if TRADE_FILE.exists():
     try: trader.update(json.loads(TRADE_FILE.read_text()))
     except Exception: pass
+if not trader.get("keywords"):
+    trader["keywords"] = list(SEED_KEYWORDS)
+
+# Investigacion automatica de tendencias: picos de copias + Dexscreener
+hot = {}  # keyword -> {"times": [ts], "last": ts, "src": "copias"|"dex"}
+HOT_WINDOW_S = 30 * 60
+HOT_MIN_COPIES = 8
+HOT_EXPIRE_S = 2 * 3600
+
+def core_keys(name, symbol):
+    keys = set()
+    sym = norm_kw(symbol)
+    if len(sym) >= 3 and not sym.isdigit(): keys.add(sym)
+    words = [w for w in "".join(c if c.isalnum() else " " for c in str(name).lower()).split() if len(w) >= 3 and not w.isdigit()]
+    if words: keys.add(words[0])
+    return keys
+
+def hot_touch(key, now, src):
+    h = hot.setdefault(key, {"times": [], "last": now, "src": src})
+    h["times"] = [x for x in h["times"] if now - x <= HOT_WINDOW_S]
+    h["times"].append(now)
+    h["last"] = now
+    if src == "dex": h["src"] = "dex"
+
+def hot_active(key, now):
+    h = hot.get(key)
+    if not h: return False
+    if now - h["last"] > HOT_EXPIRE_S: return False
+    if h["src"] == "dex": return True
+    return len([x for x in h["times"] if now - x <= HOT_WINDOW_S]) >= HOT_MIN_COPIES
+
+async def dex_trending_loop():
+    while True:
+        await asyncio.sleep(600)
+        try:
+            addrs = []
+            for url in ("https://api.dexscreener.com/token-profiles/latest/v1",
+                        "https://api.dexscreener.com/token-boosts/latest/v1"):
+                try:
+                    j = await asyncio.to_thread(http_json, url)
+                    for x in j or []:
+                        if x.get("chainId") == "solana" and x.get("tokenAddress"):
+                            addrs.append(x["tokenAddress"])
+                except Exception: pass
+            addrs = list(dict.fromkeys(addrs))[:30]
+            if not addrs: continue
+            data = await asyncio.to_thread(dex_batch, addrs)
+            now = time.time()
+            for d in data.values():
+                for k in core_keys(d["name"], d["symbol"]):
+                    hot_touch(k, now, "dex")
+            print(f"tendencias dex: {len(data)} tokens revisados, hot={len(hot)}", flush=True)
+        except Exception as e:
+            print("dex trending error:", e, flush=True)
 
 def save_trader():
     TRADE_FILE.write_text(json.dumps(trader, ensure_ascii=False, indent=1))
@@ -360,8 +420,9 @@ def check_alert(t, now):
     elif t["mcap_usd"] >= 25000: level, why = 1, f"Cruzó {fmt_usd(t['mcap_usd'])}"
     if not level: return
     stars, note = score(t, v60)
-    kw = kw_match(t)
-    star_txt = "⭐" * stars + "☆" * (5 - stars) + f" ({stars}/5)" + (f" · {note}" if note else "") + (f" · 📰 NOTICIA «{esc(kw)}»" if kw else "")
+    kw, kw_src = kw_match(t)
+    kw_tag = (f" · 📰 NOTICIA «{esc(kw)}»" if kw_src == "lista" else f" · 🔥 TENDENCIA «{esc(kw)}»") if kw else ""
+    star_txt = "⭐" * stars + "☆" * (5 - stars) + f" ({stars}/5)" + (f" · {note}" if note else "") + kw_tag
     prev = alerted.get(t["mint"])
     if prev and level <= prev[0] and now - prev[1] <= 120: return
     alerted[t["mint"]] = (level, now)
@@ -482,6 +543,7 @@ HELP = ("<b>RADAR — comandos</b>\n"
         "/estado — salud del radar (stream, polls, alertas)\n"
         "/bot — bot de trading (papel/real/off/panico)\n"
         "/keywords — memes famosos para el modo noticia\n"
+        "/tendencias — lo que el bot investiga solo\n"
         "/trades — historial del bot\n"
         "/ayuda — esto")
 
@@ -591,6 +653,22 @@ async def handle_command(text):
         else:
             tg_send("<b>Keywords (memes famosos):</b>\n" + (", ".join(esc(k) for k in kws) if kws else "(ninguna todavía)") +
                     "\n\n/keywords add &lt;palabra&gt; · /keywords quitar &lt;palabra&gt;")
+    elif cmd == "/tendencias":
+        now = time.time()
+        rows = []
+        for k, h in hot.items():
+            if not hot_active(k, now): continue
+            cnt = len([x for x in h["times"] if now - x <= HOT_WINDOW_S])
+            rows.append((cnt, k, h["src"], int((now - h["last"]) / 60)))
+        rows.sort(reverse=True)
+        if not rows:
+            tg_send("🔥 Sin tendencias calientes ahora. El bot vigila picos de copias y Dexscreener cada 10 min.")
+        else:
+            lines = ["<b>🔥 Tendencias que el bot está investigando:</b>"]
+            for cnt, k, src, mins in rows[:12]:
+                lines.append(f"• «{esc(k)}» — {cnt} copias/30min · {'Dexscreener' if src == 'dex' else 'pico de copias'} · hace {mins}min")
+            lines.append("\nTus keywords fijas: /keywords")
+            tg_send("\n".join(lines))
     elif cmd == "/trades":
         if not trader["trades"]:
             tg_send("Sin trades todavía.")
@@ -651,6 +729,8 @@ async def stream():
                     stats["last_msg"] = now
                     if m.get("txType") == "create" and m.get("mint") and m["mint"] not in tokens:
                         stats["created"] += 1
+                        for k in core_keys(m.get("name") or "", m.get("symbol") or ""):
+                            hot_touch(k, now, "copias")
                         mc_sol = m.get("marketCapSol") or 0
                         tokens[m["mint"]] = {
                             "mint": m["mint"], "name": m.get("name") or "?",
@@ -688,7 +768,7 @@ async def heartbeat():
 
 async def main():
     print("Radar arrancando…", flush=True)
-    await asyncio.gather(tg_loop(), sol_loop(), poll_loop(), fast_poll_loop(), stream(), watchdog(), heartbeat())
+    await asyncio.gather(tg_loop(), sol_loop(), poll_loop(), fast_poll_loop(), dex_trending_loop(), stream(), watchdog(), heartbeat())
 
 if __name__ == "__main__":
     asyncio.run(main())
